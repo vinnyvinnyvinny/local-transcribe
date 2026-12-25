@@ -52,28 +52,31 @@ src/
   access.ts            — which hosts and websites may use the service
   config.ts            — settings from the environment and ~/.transcribe/config.json
   models.ts            — known models and whether they are downloaded
+  audio.ts             — reads audio files with ffmpeg
   languages.ts         — languages Whisper knows
   diarize.ts           — matches timed words to speakers
   ui.ts                — the web page
   backends/
-    types.ts           — the TranscriptionBackend interface
+    types.ts           — the SpeechEngine interface
     whisper.ts         — loads and runs Whisper
-    whisper-process.ts — runs it in a child process and unloads it when idle
-    whisper-worker.ts  — that child process
+    parakeet.ts        — downloads, loads and runs Parakeet
+    engines.ts         — picks the engine for a model
+    speech-process.ts  — runs a model in a child process and unloads it when idle
+    speech-worker.ts   — that child process
   sidecar/
     process.ts         — starts and stops a Python process
     manager.ts         — the Pyannote process for speaker diarisation
     server.py          — its Python side
 ```
 
-Whisper runs in its own process because it blocks the thread it runs on, and because ending the process is what frees the model's memory.
+Speech models run in their own process because they block the thread they run on, and because ending the process is what frees the memory.
 
-`parakeet.patch` holds an unfinished NVIDIA Parakeet backend that was removed before release. Its first lines say how to restore it and what is still wrong with it.
+To add a model that uses an existing engine, add it to `KNOWN_MODELS` in `models.ts`. For a new engine, implement `SpeechEngine` and add it to `engines.ts`.
 
 ## Releasing
 
-1. Set the new version in `package.json`, `package-lock.json`, `docker-compose.yml` and `README.md`, and date its entry in `CHANGELOG.md`. `scripts/check-version.sh 2.0.0` lists anything missed.
-2. Commit, then push a matching tag such as `v2.0.0`. GitHub runs the checks, builds and tests an image for each platform, and publishes them only if everything passes.
+1. Set the new version in `package.json`, `package-lock.json`, `docker-compose.yml` and `README.md`, and date its entry in `CHANGELOG.md`. `scripts/check-version.sh 2.1.0` lists anything missed.
+2. Commit, then push a matching tag such as `v2.1.0`. GitHub runs the checks, builds and tests an image for each platform, and publishes them only if everything passes.
 3. When that has finished, publish the same commit to npm with `npm publish`.
 
 Pushing to `main` runs the checks but publishes nothing.

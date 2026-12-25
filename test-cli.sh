@@ -315,24 +315,20 @@ transcribe config
 pass "transcribe config (check output above)"
 
 # ═══════════════════════════════════════════════════════════════════════════════
-section "17. Long audio (>20 min segmentation)"
+section "17. Long audio (>20 min)"
 # ═══════════════════════════════════════════════════════════════════════════════
 
 if [[ -z "$LONG_AUDIO" || ! -f "$LONG_AUDIO" ]]; then
-  skip "Long audio not provided — skipping segmentation path test"
+  skip "Long audio not provided — skipping"
 else
   note "Using: $LONG_AUDIO — this may take several minutes..."
-  expect "Completes without offset errors; response includes segmented:true"
+  expect "Completes and returns a transcript"
   LONG_RESP=$(curl -sf -X POST "http://localhost:9876/transcribe?model=whisper-base&timestamps=word" \
     -F "audio=@$LONG_AUDIO" \
     --max-time 3600 2>&1)
   actual "$(echo "$LONG_RESP" | head -c 300)"
   if echo "$LONG_RESP" | grep -q '"transcript"'; then
-    if echo "$LONG_RESP" | grep -q '"segmented":true'; then
-      pass "Long audio → segmented:true, transcript returned"
-    else
-      pass "Long audio → transcript returned (segmented flag not set — may be under 20 min threshold)"
-    fi
+    pass "Long audio → transcript returned"
   else
     fail "Long audio → no transcript. Got: $(echo "$LONG_RESP" | head -c 200)"
   fi

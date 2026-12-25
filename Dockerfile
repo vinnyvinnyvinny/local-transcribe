@@ -17,14 +17,16 @@ RUN pip install --no-cache-dir -r requirements.txt
 FROM node:24-bookworm-slim AS node-build
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci
+# Everything runs on the CPU, so don't download the graphics card files.
+RUN ONNXRUNTIME_NODE_INSTALL=skip npm ci
 COPY . .
-# Keep only what runs: no development packages, no other platforms' engine files, and none of the
-# browser engine except the one file that Node loads.
-RUN npm run build && npm prune --omit=dev \
-  && find node_modules/onnxruntime-web/dist -type f ! -name ort-web.node.js -delete \
+# Keep only what runs: no development packages, no browser engine, and no engine files for other
+# platforms or graphics cards.
+RUN npm run build && ONNXRUNTIME_NODE_INSTALL=skip npm prune --omit=dev \
+  && find node_modules -type d -name onnxruntime-web -prune -exec rm -rf {} + \
   && find node_modules/onnxruntime-node/bin/napi-v* -mindepth 2 -maxdepth 2 \
-       ! -path "*/linux/$(node -p process.arch)" -exec rm -rf {} +
+       ! -path "*/linux/$(node -p process.arch)" -exec rm -rf {} + \
+  && find node_modules/onnxruntime-node/bin -name '*providers_*' ! -name '*providers_shared*' -delete
 
 # Stage 3: Final image
 FROM node:24-bookworm-slim

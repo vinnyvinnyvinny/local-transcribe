@@ -1,7 +1,7 @@
 {
   "name": "@vinnyvinnyvinny/local-transcribe",
-  "version": "2.0.0",
-  "description": "Lightweight local HTTP transcription service powered by Whisper — converts audio to text via a simple REST API",
+  "version": "2.1.0",
+  "description": "Lightweight local HTTP transcription service powered by Whisper and Parakeet — converts audio to text via a simple REST API",
   "type": "module",
   "main": "dist/index.js",
   "bin": {
@@ -13,11 +13,12 @@
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "lint": "tsc --noEmit",
-    "test": "tsx --test test/access.test.ts test/config.test.ts test/cli.test.ts test/whisper.test.ts test/whisper-process.test.ts test/sidecar.test.ts test/server.test.ts"
+    "test": "tsx --test test/access.test.ts test/config.test.ts test/cli.test.ts test/whisper.test.ts test/parakeet.test.ts test/speech-process.test.ts test/sidecar.test.ts test/server.test.ts"
   },
   "keywords": [
     "transcription",
     "whisper",
+    "parakeet",
     "speech-to-text",
     "audio",
     "local",
@@ -42,12 +43,13 @@
   },
   "dependencies": {
     "@fastify/multipart": "^9.0.0",
-    "@xenova/transformers": "^2.17.2",
+    "@huggingface/transformers": "~4.3.2",
     "async-mutex": "^0.5.0",
     "commander": "^12.1.0",
     "cosmiconfig": "^9.0.0",
     "fastify": "^5.12.10",
-    "ffmpeg-static": "^5.2.0"
+    "ffmpeg-static": "^5.2.0",
+    "onnxruntime-node": "1.30.0"
   },
   "overrides": {
     "protobufjs": "^7.6.6",

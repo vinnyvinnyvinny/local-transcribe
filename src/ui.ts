@@ -506,7 +506,6 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
     <div class="word-timing-area" id="wordTimingArea" style="display:none">
       <div class="word-timing-header">
         <span class="word-timing-label">Word Timings</span>
-        <span class="word-timing-note" id="wordTimingNote"></span>
       </div>
       <div class="word-chips" id="wordChips"></div>
     </div>
@@ -521,7 +520,6 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
       <span><b>Duration</b> <span id="mDur">\\u2014</span></span>
       <span><b>Model</b> <span id="mMod">\\u2014</span></span>
       <span><b>Language</b> <span id="mLang">\\u2014</span></span>
-      <span id="mSegmented" style="display:none"><b>Segmented</b> yes</span>
     </div>
   </div>
 </div>
@@ -555,9 +553,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
   var ttlBadge        = document.getElementById('ttlBadge');
   var unloadBtn       = document.getElementById('unloadBtn');
   var wordTimingArea  = document.getElementById('wordTimingArea');
-  var wordTimingNote  = document.getElementById('wordTimingNote');
   var wordChips       = document.getElementById('wordChips');
-  var mSegmented      = document.getElementById('mSegmented');
   var svcDot          = document.getElementById('svcDot');
   var svcLabel        = document.getElementById('svcLabel');
   var queueBadge      = document.getElementById('queueBadge');
@@ -1014,7 +1010,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
     result.innerHTML = '<div class=\\"loading\\"><div class=\\"spin\\"></div> ' + msg + '</div>';
   }
 
-  function renderWords(words, note) {
+  function renderWords(words) {
     wordChips.innerHTML = '';
     words.forEach(function(w) {
       var chip = document.createElement('span');
@@ -1029,8 +1025,6 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
       chip.appendChild(tsSpan);
       wordChips.appendChild(chip);
     });
-    wordTimingNote.textContent = note || '';
-    wordTimingNote.style.display = note ? 'block' : 'none';
     wordTimingArea.style.display = 'block';
   }
 
@@ -1090,7 +1084,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
       result.textContent = transcript || '(empty transcript)';
       segmentArea.style.display = 'none';
       if (ev.words && ev.words.length > 0) {
-        renderWords(ev.words, ev.timestamp_note || null);
+        renderWords(ev.words);
       } else {
         wordTimingArea.style.display = 'none';
       }
@@ -1098,7 +1092,6 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
     document.getElementById('mDur').textContent  = (ev.duration_ms / 1000).toFixed(1) + 's';
     document.getElementById('mMod').textContent  = ev.model_used || model;
     document.getElementById('mLang').textContent = ev.language || lang || 'auto';
-    mSegmented.style.display = ev.segmented ? 'inline' : 'none';
     meta.style.display = 'flex';
     copyBtn.style.display = 'inline-block';
     downloadBtn.style.display = 'inline-block';

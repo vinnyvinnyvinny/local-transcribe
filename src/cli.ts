@@ -69,7 +69,7 @@ const program = new Command();
 
 program
   .name('transcribe')
-  .description('Local Whisper transcription service')
+  .description('Local transcription service')
   .version(pkgVersion);
 
 program
@@ -136,7 +136,7 @@ program
   .command('pull <model>')
   .description('Pre-download a model to avoid first-request latency')
   .action(async (modelName: string) => {
-    const { modelByName } = await import('./models.js');
+    const { KNOWN_MODELS, modelByName } = await import('./models.js');
     const { loadConfig } = await import('./config.js');
 
     const config = await loadConfig();
@@ -144,17 +144,16 @@ program
     const known = modelByName(modelName);
     if (!known) {
       console.error(`Unknown model: ${modelName}`);
-      console.error('Available models: whisper-tiny, whisper-base, whisper-small, whisper-medium, whisper-large');
+      console.error('Available models: ' + KNOWN_MODELS.map(m => m.name).join(', '));
       process.exit(1);
     }
 
-    const { WhisperBackend } = await import('./backends/whisper.js');
+    const { downloadModel } = await import('./backends/engines.js');
     console.log(`Downloading ${modelName} (${known.size_mb} MB) to ${config.cache_dir}…`);
     console.log('This may take a few minutes for larger models.');
 
-    const b = new WhisperBackend();
-    await b.pullModel(modelName, config.cache_dir);
-    console.log(`Done. ${modelName} is ready.`);
+    await downloadModel(known, config.cache_dir);
+    console.log(`Done. ${known.name} is ready.`);
   });
 
 program

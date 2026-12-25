@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChildProcess } from 'node:child_process';
-import { WhisperProcess } from '../src/backends/whisper-process.js';
+import { SpeechProcess } from '../src/backends/speech-process.js';
 import { isAlive } from './fake-python.js';
 
-const childOf = (whisper: WhisperProcess) => (whisper as unknown as { child: ChildProcess | null }).child;
+const childOf = (whisper: SpeechProcess) => (whisper as unknown as { child: ChildProcess | null }).child;
 const notAudio = Buffer.from('not audio');
 
 test('a failed job unloads the model when model_ttl is 0', async () => {
-  const whisper = new WhisperProcess();
+  const whisper = new SpeechProcess();
   const job = whisper.transcribe(notAudio, { model: 'whisper-tiny', modelTtl: 0 });
   job.catch(() => {});
   while (!childOf(whisper)) await new Promise(r => setTimeout(r, 5));
@@ -19,7 +19,7 @@ test('a failed job unloads the model when model_ttl is 0', async () => {
 });
 
 test('the process is kept between jobs when model_ttl says so, until unloaded', async () => {
-  const whisper = new WhisperProcess();
+  const whisper = new SpeechProcess();
   await assert.rejects(whisper.transcribe(notAudio, { model: 'whisper-tiny', modelTtl: -1 }));
   const { pid } = childOf(whisper)!;
   await assert.rejects(whisper.transcribe(notAudio, { model: 'whisper-tiny', modelTtl: -1 }));
@@ -29,7 +29,7 @@ test('the process is kept between jobs when model_ttl says so, until unloaded', 
 });
 
 test('a killed process fails its job, and the next job still runs', async () => {
-  const whisper = new WhisperProcess();
+  const whisper = new SpeechProcess();
   const job = whisper.transcribe(notAudio, { model: 'whisper-tiny', modelTtl: -1 });
   job.catch(() => {});
   while (!childOf(whisper)) await new Promise(r => setTimeout(r, 5));
