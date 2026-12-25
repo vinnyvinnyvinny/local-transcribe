@@ -1,8 +1,10 @@
 import { spawn } from 'child_process';
+import { mkdir } from 'fs/promises';
 import { createRequire } from 'module';
+import { join } from 'path';
 import type { TranscribeOptions, TranscriptResult, ProgressEvent, WordTimestamp } from './types.js';
 import { LANGUAGES } from '../languages.js';
-import { modelByName } from '../models.js';
+import { isModelDownloaded, modelByName } from '../models.js';
 
 // ffmpeg-static is CJS — use createRequire to import it from an ESM project.
 const _require = createRequire(import.meta.url);
@@ -320,8 +322,14 @@ export class WhisperBackend {
   async pullModel(modelName: string, cacheDir?: string): Promise<void> {
     const known = modelByName(modelName);
     const xenovaId = known?.xenova_id ?? `Xenova/${modelName}`;
+    // The library only logs a warning when it cannot save a model, so check before and after.
+    const notSaved = () => new Error(
+      `The model could not be saved to ${cacheDir}. Check that there is space, and permission to write there.`,
+    );
+    if (cacheDir) await mkdir(join(cacheDir, xenovaId), { recursive: true }).catch(() => { throw notSaved(); });
     const tmp = await loadPipeline(xenovaId, cacheDir);
     await disposePipelineInstance(tmp);
+    if (known && cacheDir && !isModelDownloaded(known, cacheDir)) throw notSaved();
   }
 
   private async disposePipeline(): Promise<void> {

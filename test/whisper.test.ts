@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { WhisperBackend, collapseTranscriptLoops, mostLikely, tuneEncoder } from '../src/backends/whisper.js';
 
 const SAMPLE_RATE = 16000;
@@ -114,4 +117,14 @@ test('plain transcription asks for time markers, and keeps them out of the live 
   assert.equal(asked['return_timestamps'], true);
   assert.deepEqual(partials, ['7 8']);
   assert.equal(result.transcript, 'hello there');
+});
+
+test('a download that cannot be saved fails instead of appearing to finish', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'transcribe-readonly-'));
+  chmodSync(dir, 0o555);
+  try {
+    await assert.rejects(new WhisperBackend().pullModel('whisper-tiny', dir), /could not be saved/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
