@@ -1,10 +1,8 @@
 import { spawn } from 'child_process';
 import { createRequire } from 'module';
-import { writeFileSync, unlinkSync } from 'fs';
-import { tmpdir } from 'os';
-import { join } from 'path';
-import type { TranscriptionBackend, TranscribeOptions, TranscriptResult, ModelInfo, ProgressEvent, WordTimestamp } from './types.js';
-import { modelByName, KNOWN_MODELS } from '../models.js';
+import type { TranscribeOptions, TranscriptResult, ProgressEvent, WordTimestamp } from './types.js';
+import { LANGUAGES } from '../languages.js';
+import { modelByName } from '../models.js';
 
 // ffmpeg-static is CJS — use createRequire to import it from an ESM project.
 const _require = createRequire(import.meta.url);
@@ -18,68 +16,71 @@ type Pipeline = any;
 const SEGMENT_CORE_S = 600;   // 10 min of audio collected per segment
 const LEAD_IN_S = 15;         // Prior audio fed to model before collection window (non-initial segments only)
 const TRAIL_S = 15;           // Trailing audio fed to model after collection window; next segment picks it up
+const WINDOW_SAMPLES = 30 * 16000; // Whisper hears 30 seconds at a time
 const MANUAL_SEG_THRESHOLD_S = 1200; // Trigger at >20 min (conservative headroom above 30-min failure point)
 
 // Error prefixes — caught by server to set appropriate HTTP status codes.
 export const ERR_TINY_MODEL = 'WORD_TIMESTAMPS_TINY:';
 export const ERR_BUG551 = 'WORD_TIMESTAMPS_BUG551:';
+export const ERR_BAD_AUDIO = 'BAD_AUDIO:';
 
-// Post-processing: truncate hallucination loops.
-// Whisper can get stuck repeating a word when the model loses confidence at the end
-// of audio. Detect 3+ consecutive identical words and truncate at the first repeat.
+// Post-processing: collapse hallucination loops.
+// Whisper can get stuck repeating a word when the model loses confidence. Collapse any
+// run of 3+ identical words to MAX_REPEATS, and always keep what follows the run: people
+// do say "no, no, no", so a run is not evidence that the rest of the audio is bad.
+const MAX_REPEATS = 2;
 
 function cleanToken(w: string): string {
   return w.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-function truncateWordLoop(words: WordTimestamp[]): WordTimestamp[] {
-  for (let i = 0; i <= words.length - 3; i++) {
-    const a = cleanToken(words[i].word);
-    const b = cleanToken(words[i + 1].word);
-    const c = cleanToken(words[i + 2].word);
-    if (a && a === b && a === c) {
-      return words.slice(0, i + 1); // keep through i, drop the repetition
-    }
+export function collapseWordLoops(words: WordTimestamp[]): WordTimestamp[] {
+  const kept: WordTimestamp[] = [];
+  let previous = '';
+  let run = 0;
+  for (const word of words) {
+    const token = cleanToken(word.word);
+    run = token && token === previous ? run + 1 : 1;
+    previous = token;
+    if (run <= MAX_REPEATS) kept.push(word);
   }
-  return words;
+  return kept;
 }
 
-function truncateTranscriptLoop(text: string): string {
+/**
+ * Whisper sometimes gives a word no duration (start === end). Some are hallucinations but many
+ * are real words, so they stay in the transcript and are left out only of the timed word list.
+ */
+function finaliseWords(heard: WordTimestamp[]): { transcript: string; words: WordTimestamp[] } {
+  return {
+    transcript: collapseWordLoops(heard).map(w => w.word).join('').trim(),
+    words: collapseWordLoops(heard.filter(w => w.end > w.start)),
+  };
+}
+
+/** Picks the highest score, and says how likely it is compared with the others. */
+export function mostLikely(codes: string[], scores: number[]): { code: string; probability: number } {
+  const top = Math.max(...scores);
+  const total = scores.reduce((sum, score) => sum + Math.exp(score - top), 0);
+  return { code: codes[scores.indexOf(top)]!, probability: 1 / total };
+}
+
+export function collapseTranscriptLoops(text: string): string {
   // Match any word repeated 3+ times consecutively (case-insensitive) and keep only 2.
-  return text.replace(/\b(\w+)((?:\s+\1){2,})/gi, '$1 $1');
+  return text.replace(/\b(\w+)((?:\s+\1\b){2,})/gi, '$1 $1');
 }
 
-export class WhisperBackend implements TranscriptionBackend {
+/** Loads and runs Whisper in the current process. The server uses it through WhisperProcess. */
+export class WhisperBackend {
   private pipeline: Pipeline = null;
   private currentXenovaId: string | null = null;
-  private currentModelName: string | null = null;
-  private lastModel: (typeof KNOWN_MODELS)[0] | null = null;
-  private disposeTimer: ReturnType<typeof setTimeout> | null = null;
 
-  async isAvailable(): Promise<boolean> {
-    return true;
-  }
-
-  modelInfo(): ModelInfo {
-    if (this.lastModel) {
-      return { name: this.lastModel.name, xenova_id: this.lastModel.xenova_id, size_mb: this.lastModel.size_mb };
-    }
-    return { name: 'whisper', xenova_id: '', size_mb: 0 };
-  }
-
-  loadedModel(): string | null {
-    return this.currentModelName;
-  }
-
-  async transcribe(audio: Buffer, options: TranscribeOptions): Promise<TranscriptResult> {
+  async transcribe(audioPath: string, options: TranscribeOptions): Promise<TranscriptResult> {
     const modelName = options.model ?? 'whisper-base';
     const known = modelByName(modelName);
-    this.lastModel = known ?? null;
     const xenovaId = known?.xenova_id ?? `Xenova/${modelName}`;
     const cacheDir = options.cacheDir;
-    const language = options.language ?? 'auto';
-    const device = options.device ?? 'auto';
-    const modelTtl = options.modelTtl ?? 0;
+    const requested = options.language ?? 'auto';
     const onProgress = options.onProgress;
 
     // Word timestamps: tiny model guard — fail fast before any expensive work.
@@ -87,43 +88,30 @@ export class WhisperBackend implements TranscriptionBackend {
       throw new Error(`${ERR_TINY_MODEL} whisper-tiny does not produce reliable word-level timestamps. Use whisper-base or larger.`);
     }
 
-    // Cancel any pending dispose timer — we're about to use the model.
-    this.clearDisposeTimer();
-
-    const pcmData = await decodeAudioWithFfmpeg(audio);
+    const pcmData = await decodeAudioWithFfmpeg(audioPath);
     const durationSec = pcmData.length / 16000;
     const duration_ms = Math.round(durationSec * 1000);
 
     // Reuse the loaded pipeline if it's the same model; otherwise reload.
     if (!this.pipeline || this.currentXenovaId !== xenovaId) {
       await this.disposePipeline();
-      this.pipeline = await loadPipeline(xenovaId, cacheDir, device, onProgress);
+      this.pipeline = await loadPipeline(xenovaId, cacheDir, onProgress);
       this.currentXenovaId = xenovaId;
-      this.currentModelName = modelName;
     } else {
       console.log(`[whisper] Reusing loaded model: ${xenovaId}`);
     }
 
     onProgress?.({ status: 'transcribing' });
 
-    let result: TranscriptResult;
+    // Always tell the model which language to expect. Left to choose for itself, the library lets it
+    // skip the instruction to transcribe, and most of the speech is lost.
+    const language = requested === 'auto' ? await this.detectLanguage(pcmData) : requested;
 
     if (options.wordTimestamps && durationSec > MANUAL_SEG_THRESHOLD_S) {
       // Long audio: manual segmentation bypasses Bug #1357 (library offset accumulation drift).
-      result = await this.transcribeLong(pcmData, modelName, language, durationSec, onProgress);
-    } else {
-      result = await this.transcribeSingle(pcmData, modelName, language, duration_ms, options);
+      return this.transcribeLong(pcmData, modelName, language, durationSec, onProgress);
     }
-
-    // Lifecycle: decide what to do with the pipeline after the request.
-    if (modelTtl === 0) {
-      await this.disposePipeline();
-    } else if (modelTtl > 0) {
-      this.scheduleDispose(modelTtl);
-    }
-    // modelTtl === -1 (persistent) — model stays loaded.
-
-    return result;
+    return this.transcribeSingle(pcmData, modelName, language, duration_ms, options);
   }
 
   private async transcribeSingle(
@@ -138,6 +126,7 @@ export class WhisperBackend implements TranscriptionBackend {
     const pipelineOptions: Record<string, unknown> = {
       sampling_rate: 16000,
       task: 'transcribe',
+      language,
       chunk_length_s: 30,
       stride_length_s: 5,
       // Hallucination loop mitigation: bans any 15-gram that has already appeared in
@@ -152,29 +141,21 @@ export class WhisperBackend implements TranscriptionBackend {
     if (onProgress) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       pipelineOptions['callback_function'] = (beams: any) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const partial: string = (this.pipeline.tokenizer as any).decode(
-          beams?.[0]?.output_token_ids ?? [], { skip_special_tokens: true }
-        );
+        const partial = this.partialText(beams?.[0]?.output_token_ids ?? []);
         if (partial) onProgress({ status: 'transcribing', partial });
       };
     }
 
-    if (language !== 'auto') {
-      pipelineOptions['language'] = language;
-    }
-
-    if (options.wordTimestamps) {
-      pipelineOptions['return_timestamps'] = 'word';
-    }
+    // Without time markers, Whisper often gives up after a word or two on a stretch of audio that
+    // starts mid-sentence, losing up to 30 seconds of speech. So ask for them even when unused.
+    pipelineOptions['return_timestamps'] = options.wordTimestamps ? 'word' : true;
 
     const result = await this.pipeline(pcm, pipelineOptions);
     const transcript = (result?.text ?? '').trim();
-    const detectedLanguage = (result?.language as string | undefined) ?? language;
     const durationSec = pcm.length / 16000;
 
     if (!options.wordTimestamps) {
-      return { transcript: truncateTranscriptLoop(transcript), duration_ms, model_used: modelName, language: detectedLanguage };
+      return { transcript: collapseTranscriptLoops(transcript), duration_ms, model_used: modelName, language };
     }
 
     const raw = (result.chunks ?? []) as Array<{ text: string; timestamp: [number, number] }>;
@@ -184,26 +165,17 @@ export class WhisperBackend implements TranscriptionBackend {
       throw new Error(`${ERR_BUG551} All word timestamps are equal — broken output. Try again or use chunk-level timestamps.`);
     }
 
-    const rawWords: WordTimestamp[] = raw
-      .map(w => ({
-        word: w.text,
-        start: w.timestamp?.[0] ?? 0,
-        end: w.timestamp?.[1] ?? 0,
-      }))
-      // Zero-duration tokens (start === end) are a Whisper hallucination artefact —
-      // the model assigned no audio evidence to that token. Drop them.
-      .filter(w => w.end > w.start);
-
-    // Truncate repetition loops: if 3+ consecutive words are identical the model has
-    // entered a hallucination loop — keep only the first of the run.
-    const words = truncateWordLoop(rawWords);
-    const cleanTranscript = words.map(w => w.word).join('').trim();
+    const { transcript: cleanTranscript, words } = finaliseWords(raw.map(w => ({
+      word: w.text,
+      start: w.timestamp?.[0] ?? 0,
+      end: w.timestamp?.[1] ?? 0,
+    })));
 
     return {
       transcript: cleanTranscript,
       duration_ms,
       model_used: modelName,
-      language: detectedLanguage,
+      language,
       words,
       // Tail-end drift: last few words of any multi-chunk audio (>30s) may be up to 5s early.
       // Root cause: Whisper pads the final chunk with silence; stride compensation doesn't fully account for it.
@@ -211,6 +183,36 @@ export class WhisperBackend implements TranscriptionBackend {
         ? 'Final words may be up to 5s early due to chunk padding — known Whisper limitation.'
         : undefined,
     };
+  }
+
+  /** The language spoken at the start, moving on if the first 30 seconds are unclear (silence, music). */
+  private async detectLanguage(pcm: Float32Array): Promise<string> {
+    const { model, processor, tokenizer } = this.pipeline;
+    const { Tensor } = await import('@xenova/transformers');
+    const [start] = tokenizer.model.convert_tokens_to_ids(['<|startoftranscript|>']);
+    const codes = LANGUAGES.map(([code]) => code);
+    const ids: number[] = tokenizer.model.convert_tokens_to_ids(codes.map(code => `<|${code}|>`));
+
+    let best = { code: 'en', probability: 0 };
+    for (let at = 0; at < Math.min(pcm.length, 3 * WINDOW_SAMPLES) && best.probability < 0.5; at += WINDOW_SAMPLES) {
+      const { input_features } = await processor(pcm.subarray(at, at + WINDOW_SAMPLES));
+      const { logits } = await model({
+        input_features,
+        decoder_input_ids: new Tensor('int64', BigInt64Array.from([BigInt(start)]), [1, 1]),
+      });
+      const heard = mostLikely(codes, ids.map(id => logits.data[id]));
+      if (heard.probability > best.probability) best = heard;
+    }
+    console.log(`[whisper] Language: ${best.code} (${Math.round(best.probability * 100)}%)`);
+    return best.code;
+  }
+
+  /** Text so far, without special tokens and time markers, which all come after the ordinary tokens. */
+  private partialText(tokens: number[]): string {
+    const { tokenizer } = this.pipeline;
+    const [firstSpecial] = tokenizer.model.convert_tokens_to_ids(['<|endoftext|>']);
+    const spoken = tokens.filter(t => t < firstSpecial);
+    return spoken.length ? tokenizer.decode(spoken) : '';
   }
 
   private async transcribeLong(
@@ -223,8 +225,6 @@ export class WhisperBackend implements TranscriptionBackend {
     const sampleRate = 16000;
     const numSegments = Math.ceil(durationSec / SEGMENT_CORE_S);
     const allWords: WordTimestamp[] = [];
-    const textParts: string[] = [];
-    let detectedLanguage = language;
 
     console.log(`[whisper] Long audio (${durationSec.toFixed(0)}s) — manual segmentation: ${numSegments} segment(s) of ${SEGMENT_CORE_S}s`);
 
@@ -246,27 +246,23 @@ export class WhisperBackend implements TranscriptionBackend {
       const endSample = Math.min(Math.floor(audioEndSec * sampleRate), pcm.length);
       const segmentPcm = pcm.subarray(startSample, endSample);
 
-      const accumulatedText = textParts.join(' ');
+      const accumulatedText = allWords.map(w => w.word).join('').trim();
 
       const segOpts: Record<string, unknown> = {
         sampling_rate: sampleRate,
         task: 'transcribe',
+        language,
         chunk_length_s: 30,
         stride_length_s: 5,
         no_repeat_ngram_size: 15,
         return_timestamps: 'word',
       };
 
-      if (language !== 'auto') segOpts['language'] = language;
-
       if (onProgress) {
         // Emit accumulated prior-segments text + current segment partial for streaming clients.
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         segOpts['callback_function'] = (beams: any) => {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const segPartial: string = (this.pipeline.tokenizer as any).decode(
-            beams?.[0]?.output_token_ids ?? [], { skip_special_tokens: true }
-          );
+          const segPartial = this.partialText(beams?.[0]?.output_token_ids ?? []);
           const display = accumulatedText ? accumulatedText + ' ' + segPartial : segPartial;
           if (display) onProgress({ status: 'transcribing', partial: display });
         };
@@ -275,10 +271,6 @@ export class WhisperBackend implements TranscriptionBackend {
       console.log(`[whisper] Segment ${i + 1}/${numSegments}: ${audioStartSec.toFixed(0)}s–${audioEndSec.toFixed(0)}s (${leadIn > 0 ? leadIn + 's lead-in + ' : ''}${SEGMENT_CORE_S}s core)`);
 
       const segResult = await this.pipeline(segmentPcm, segOpts);
-
-      if (isFirst && segResult.language) {
-        detectedLanguage = segResult.language as string;
-      }
 
       const segWords = (segResult.chunks ?? []) as Array<{ text: string; timestamp: [number, number] }>;
 
@@ -290,8 +282,6 @@ export class WhisperBackend implements TranscriptionBackend {
         if (relStart < leadIn) continue;
         // For non-last segments: skip trailing overlap — picked up by next segment's lead-in.
         if (!isLast && relStart >= leadIn + SEGMENT_CORE_S) continue;
-        // Zero-duration tokens are hallucination artefacts — drop them.
-        if (relEnd <= relStart) continue;
 
         // Absolute time = relative position within segment audio - lead-in offset + segment start.
         const absStart = relStart - leadIn + i * SEGMENT_CORE_S;
@@ -299,26 +289,23 @@ export class WhisperBackend implements TranscriptionBackend {
 
         allWords.push({ word: w.text, start: absStart, end: absEnd });
       }
-
-      textParts.push((segResult.text ?? '').trim());
     }
 
+    // Build the transcript from the de-overlapped words. Each segment's raw text also covers
+    // its lead-in and trailing overlap, so joining those would repeat ~30s at every boundary.
+    const { transcript, words } = finaliseWords(allWords);
+
     // Bug #551 guard on the merged output.
-    if (allWords.length > 1 && allWords.every(w => w.start === allWords[0].start)) {
+    if (words.length > 1 && words.every(w => w.start === words[0].start)) {
       throw new Error(`${ERR_BUG551} All word timestamps are equal — broken output from the model.`);
     }
 
-    const finalWords = truncateWordLoop(allWords);
-    const finalTranscript = finalWords.length < allWords.length
-      ? finalWords.map(w => w.word).join('').trim()
-      : textParts.join(' ');
-
     return {
-      transcript: finalTranscript,
+      transcript,
       duration_ms: Math.round(durationSec * 1000),
       model_used: modelName,
-      language: detectedLanguage,
-      words: finalWords,
+      language,
+      words,
       segmented: true,
       // Tail-end drift (within each segment's final chunk) is contained to the last few words
       // of each 10-min window — correct for 99%+ of content.
@@ -328,38 +315,13 @@ export class WhisperBackend implements TranscriptionBackend {
 
   /**
    * Download a model to cache without returning a transcript.
-   * Always disposes after download regardless of TTL setting.
+   * Always disposes after download.
    */
-  async pullModel(modelName: string, cacheDir?: string, device?: string): Promise<void> {
+  async pullModel(modelName: string, cacheDir?: string): Promise<void> {
     const known = modelByName(modelName);
     const xenovaId = known?.xenova_id ?? `Xenova/${modelName}`;
-    const tmp = await loadPipeline(xenovaId, cacheDir, device ?? 'auto');
+    const tmp = await loadPipeline(xenovaId, cacheDir);
     await disposePipelineInstance(tmp);
-  }
-
-  /** Explicitly unload the current model and cancel any pending dispose timer. */
-  async unload(): Promise<void> {
-    this.clearDisposeTimer();
-    await this.disposePipeline();
-    console.log('[whisper] Model explicitly unloaded.');
-  }
-
-  private scheduleDispose(ttlSeconds: number): void {
-    this.clearDisposeTimer();
-    console.log(`[whisper] Keep-warm: will dispose in ${ttlSeconds}s if idle.`);
-    this.disposeTimer = setTimeout(async () => {
-      this.disposeTimer = null;
-      console.log('[whisper] Keep-warm TTL expired — disposing.');
-      await this.disposePipeline();
-    }, ttlSeconds * 1000);
-    if (this.disposeTimer.unref) this.disposeTimer.unref();
-  }
-
-  private clearDisposeTimer(): void {
-    if (this.disposeTimer) {
-      clearTimeout(this.disposeTimer);
-      this.disposeTimer = null;
-    }
   }
 
   private async disposePipeline(): Promise<void> {
@@ -367,7 +329,6 @@ export class WhisperBackend implements TranscriptionBackend {
     await disposePipelineInstance(this.pipeline);
     this.pipeline = null;
     this.currentXenovaId = null;
-    this.currentModelName = null;
   }
 }
 
@@ -391,10 +352,36 @@ async function disposePipelineInstance(pipeline: Pipeline): Promise<void> {
   console.log('[whisper] Pipeline disposed.');
 }
 
-async function loadPipeline(
+/**
+ * For every 30 seconds of audio, the encoder also returns its attention tables: 3.4 GB of them for
+ * whisper-medium, 5.8 GB for whisper-large. Nothing uses them, so ask only for the result.
+ *
+ * Also keeps the last result, because language detection and transcription both start by encoding
+ * the same 30 seconds, and that is slow.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function tuneEncoder(encoder: any): void {
+  const run = encoder.run.bind(encoder);
+  let last: { audio: Float32Array; output: unknown } | null = null;
+  encoder.run = async (input: { input_features: { data: Float32Array } }) => {
+    const audio = input.input_features.data;
+    if (last?.audio.length === audio.length && last.audio.every((x, i) => x === audio[i])) return last.output;
+    last = null;
+    const output = await run(input, ['last_hidden_state']);
+    last = { audio, output };
+    return output;
+  };
+}
+
+async function loadPipeline(...args: Parameters<typeof createPipeline>): Promise<Pipeline> {
+  const pipe = await createPipeline(...args);
+  tuneEncoder(pipe.model.session);
+  return pipe;
+}
+
+async function createPipeline(
   xenovaId: string,
   cacheDir?: string,
-  device: string = 'auto',
   onProgress?: (event: ProgressEvent) => void,
 ): Promise<Pipeline> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -405,7 +392,7 @@ async function loadPipeline(
     env.cacheDir = cacheDir;
   }
 
-  console.log(`[whisper] Loading model: ${xenovaId} (device: ${device})`);
+  console.log(`[whisper] Loading model: ${xenovaId}`);
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const progressCallback = (progress: any) => {
@@ -418,36 +405,17 @@ async function loadPipeline(
     }
   };
 
-  if (device === 'cpu') {
-    const pipe = await pipeline('automatic-speech-recognition', xenovaId, { device: 'cpu', progress_callback: progressCallback });
-    console.log('[whisper] Model loaded on CPU.');
-    return pipe;
-  }
-
-  // device is 'auto', 'cuda', or 'coreml'.
-  // @xenova/transformers may throw when requesting a GPU device that isn't available
-  // rather than falling back gracefully. We catch and retry on CPU.
-  try {
-    const pipe = await pipeline('automatic-speech-recognition', xenovaId, { device, progress_callback: progressCallback });
-    console.log(`[whisper] Model loaded on ${device}.`);
-    return pipe;
-  } catch (err) {
-    console.warn(`[whisper] Failed to load on device "${device}" — falling back to CPU. Error: ${err}`);
-    const pipe = await pipeline('automatic-speech-recognition', xenovaId, { device: 'cpu', progress_callback: progressCallback });
-    console.log('[whisper] Model loaded on CPU (fallback).');
-    return pipe;
-  }
+  const pipe = await pipeline('automatic-speech-recognition', xenovaId, { progress_callback: progressCallback });
+  console.log('[whisper] Model loaded.');
+  return pipe;
 }
 
-async function decodeAudioWithFfmpeg(audioBuffer: Buffer): Promise<Float32Array> {
-  const tmpIn = join(tmpdir(), `transcribe-audio-${Date.now()}.tmp`);
-  writeFileSync(tmpIn, audioBuffer);
-
+async function decodeAudioWithFfmpeg(audioPath: string): Promise<Float32Array> {
   return new Promise((resolve, reject) => {
     const ff = spawn(ffmpegBin, [
       '-hide_banner',
       '-loglevel', 'error',
-      '-i', tmpIn,
+      '-i', audioPath,
       '-ar', '16000',
       '-ac', '1',
       '-f', 'f32le',
@@ -463,23 +431,21 @@ async function decodeAudioWithFfmpeg(audioBuffer: Buffer): Promise<Float32Array>
     });
 
     ff.on('error', (err) => {
-      try { unlinkSync(tmpIn); } catch { /* ignore */ }
       reject(new Error(`ffmpeg spawn failed: ${err.message}`));
     });
 
     ff.on('close', (code) => {
-      try { unlinkSync(tmpIn); } catch { /* ignore */ }
       if (code !== 0) {
-        reject(new Error(`ffmpeg exited with code ${code}`));
+        reject(new Error(`${ERR_BAD_AUDIO} The file could not be read as audio.`));
         return;
       }
       const raw = Buffer.concat(chunks);
+      if (raw.byteLength === 0) {
+        reject(new Error(`${ERR_BAD_AUDIO} The file contains no audio.`));
+        return;
+      }
       const pcm = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
       resolve(pcm);
     });
   });
-}
-
-export function listKnownModels() {
-  return KNOWN_MODELS;
 }

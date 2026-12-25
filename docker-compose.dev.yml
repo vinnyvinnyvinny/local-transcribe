@@ -1,0 +1,16 @@
+# For working on the code. Builds from this folder, and uses its own name, port, network and
+# models, so it can run beside an installed copy. To make it the default here, set this in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.dev.yml
+name: local-transcribe-dev
+
+services:
+  transcribe:
+    image: local-transcribe:dev
+    build: .
+    ports: !override
+      - "127.0.0.1:${DEV_PORT:-9880}:8080"
+    restart: "no"
+
+networks:
+  default:
+    name: local-transcribe-dev

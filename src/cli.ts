@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
-import { readFileSync, writeFileSync, existsSync, unlinkSync, mkdirSync } from 'fs';
+import { chmodSync, readFileSync, writeFileSync, existsSync, unlinkSync, mkdirSync } from 'fs';
 import { homedir } from 'os';
 import { join, dirname, resolve, basename } from 'path';
 import { fileURLToPath } from 'url';
@@ -22,6 +22,17 @@ function readPid(): number | null {
   }
 }
 
+/** Where the service is listening: the port it was started on, or the configured one if not known. */
+async function serviceUrl(): Promise<string> {
+  const pid = readPid();
+  if (pid && isRunning(pid)) {
+    const port = parseInt(readFileSync(PID_FILE, 'utf-8').split('\n')[1] ?? '', 10);
+    if (port) return `http://127.0.0.1:${port}`;
+  }
+  const { loadConfig } = await import('./config.js');
+  return `http://127.0.0.1:${(await loadConfig()).port}`;
+}
+
 function isRunning(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -29,6 +40,23 @@ function isRunning(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+/** Ask a question without showing what is typed. */
+async function askHidden(question: string): Promise<string> {
+  const { createInterface } = await import('readline');
+  const { Writable } = await import('stream');
+  process.stdout.write(question);
+  const silent = new Writable({ write: (_chunk, _encoding, done) => done() });
+  const rl = createInterface({ input: process.stdin, output: silent, terminal: process.stdin.isTTY });
+  const answer = await new Promise<string>(done => {
+    rl.once('line', done);
+    rl.once('close', () => done(''));
+    rl.once('SIGINT', () => process.exit(130));
+  });
+  rl.close();
+  process.stdout.write('\n');
+  return answer.trim();
 }
 
 let pkgVersion = '1.0.0';
@@ -55,20 +83,22 @@ program
       process.exit(0);
     }
 
+    const { loadConfig, wholeNumber } = await import('./config.js');
+    const port = options.port === undefined ? (await loadConfig()).port : wholeNumber(options.port, 1, 65535);
+    if (port === undefined) {
+      console.error(`Invalid port: ${options.port}`);
+      process.exit(1);
+    }
+
     // Write PID before the server starts so stop works even if startup is slow.
+    // The port goes with it, so that the other commands can find the service.
     ensureStateDir();
-    writeFileSync(PID_FILE, String(process.pid));
+    writeFileSync(PID_FILE, `${process.pid}\n${port}\n`);
 
-    process.on('SIGTERM', () => {
+    // startServer() handles SIGTERM and SIGINT, and exits once its child processes have stopped.
+    process.on('exit', () => {
       try { unlinkSync(PID_FILE); } catch { /* ignore */ }
-      process.exit(0);
     });
-    process.on('SIGINT', () => {
-      try { unlinkSync(PID_FILE); } catch { /* ignore */ }
-      process.exit(0);
-    });
-
-    const port = options.port ? parseInt(options.port, 10) : undefined;
 
     // Dynamic import to defer loading the heavy transcription deps until start is called.
     const { startServer } = await import('./server.js');
@@ -104,11 +134,12 @@ program
 
 program
   .command('pull <model>')
-  .description('Pre-download a Whisper model (avoids first-request latency)')
+  .description('Pre-download a model to avoid first-request latency')
   .action(async (modelName: string) => {
     const { modelByName } = await import('./models.js');
     const { loadConfig } = await import('./config.js');
-    const { WhisperBackend } = await import('./backends/whisper.js');
+
+    const config = await loadConfig();
 
     const known = modelByName(modelName);
     if (!known) {
@@ -117,12 +148,12 @@ program
       process.exit(1);
     }
 
-    const config = await loadConfig();
-    console.log(`Downloading ${modelName} (${known.size_mb} MB) to ${config.cache_dir}...`);
+    const { WhisperBackend } = await import('./backends/whisper.js');
+    console.log(`Downloading ${modelName} (${known.size_mb} MB) to ${config.cache_dir}…`);
     console.log('This may take a few minutes for larger models.');
 
     const b = new WhisperBackend();
-    await b.pullModel(modelName, config.cache_dir, config.device);
+    await b.pullModel(modelName, config.cache_dir);
     console.log(`Done. ${modelName} is ready.`);
   });
 
@@ -135,13 +166,13 @@ program
     const config = await loadConfig();
 
     console.log(`\nDefault model: ${config.default_model}\n`);
-    console.log('Model            Size       Status');
-    console.log('─────────────────────────────────────────');
+    console.log('Model                       Size       Status');
+    console.log('────────────────────────────────────────────────────');
     for (const m of KNOWN_MODELS) {
       const downloaded = isModelDownloaded(m, config.cache_dir);
       const status = downloaded ? '✓ downloaded' : '  not downloaded';
       const sizePad = `${m.size_mb} MB`.padStart(9);
-      console.log(`${m.name.padEnd(17)}${sizePad}   ${status}`);
+      console.log(`${m.name.padEnd(25)}${sizePad}   ${status}`);
     }
     console.log('');
   });
@@ -150,9 +181,7 @@ program
   .command('unload')
   .description('Unload the currently loaded model from memory (for persistent/keep-warm mode)')
   .action(async () => {
-    const { loadConfig } = await import('./config.js');
-    const config = await loadConfig();
-    const url = `http://127.0.0.1:${config.port}/models/unload`;
+    const url = `${await serviceUrl()}/models/unload`;
     try {
       const res = await fetch(url, { method: 'POST' });
       const data = await res.json() as Record<string, unknown>;
@@ -176,7 +205,7 @@ program
   .action(async () => {
     const { loadConfig } = await import('./config.js');
     const config = await loadConfig();
-    console.log(JSON.stringify(config, null, 2));
+    console.log(JSON.stringify({ ...config, hf_token: config.hf_token ? '(set)' : undefined }, null, 2));
   });
 
 program
@@ -193,10 +222,8 @@ program
       process.exit(1);
     }
 
-    const { loadConfig } = await import('./config.js');
-    const config = await loadConfig();
-
-    const url = new URL(`http://127.0.0.1:${config.port}/transcribe`);
+    const service = await serviceUrl();
+    const url = new URL(`${service}/transcribe`);
     if (options.model) url.searchParams.set('model', options.model);
     if (options.timestamps) url.searchParams.set('timestamps', 'word');
 
@@ -208,7 +235,7 @@ program
     try {
       res = await fetch(url.toString(), { method: 'POST', body: form });
     } catch {
-      console.error(`Could not reach service at http://127.0.0.1:${config.port}. Is it running? Use: transcribe start`);
+      console.error(`Could not reach service at ${service}. Is it running? Use: transcribe start`);
       process.exit(1);
       return;
     }
@@ -235,32 +262,22 @@ program
 program
   .command('diarize-setup')
   .description('Set up speaker diarisation (one-time setup — requires HuggingFace account)')
-  .option('--token <token>', 'HuggingFace token (alternative to HF_TOKEN env var)')
+  .option('--token <token>', 'HuggingFace token. Visible to other programs while this runs: safer to leave out and be asked')
   .action(async (options) => {
-    const { execSync, spawnSync } = await import('child_process');
-    const readline = await import('readline');
-    const { writeFileSync, mkdirSync, existsSync } = await import('fs');
-    const { homedir } = await import('os');
+    const { spawnSync } = await import('child_process');
+    const { CONFIG_PATH } = await import('./config.js');
 
     // Step 1: Print terms notice.
     console.log('');
     console.log('Before running setup, accept pyannote model terms at:');
     console.log('  https://huggingface.co/pyannote/speaker-diarization-3.1');
+    console.log('  https://huggingface.co/pyannote/segmentation-3.0');
     console.log('');
 
     // Step 2: Resolve HuggingFace token.
     let hfToken: string = options.token ?? process.env['HF_TOKEN'] ?? '';
 
-    if (!hfToken) {
-      // Interactive prompt.
-      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-      hfToken = await new Promise<string>((resolve) => {
-        rl.question('Enter your HuggingFace token: ', (answer) => {
-          rl.close();
-          resolve(answer.trim());
-        });
-      });
-    }
+    if (!hfToken) hfToken = await askHidden('Enter your HuggingFace token (it will not be shown): ');
 
     if (!hfToken) {
       console.error('No HuggingFace token provided. Aborting.');
@@ -275,31 +292,14 @@ program
       PYTHONPATH: `/usr/local/lib/python3.11/site-packages${process.env['PYTHONPATH'] ? `:${process.env['PYTHONPATH']}` : ''}`,
     };
 
-    // Step 3: Login via huggingface-cli — optional, only caches token to ~/.huggingface/token.
-    // The model download (step 4) passes use_auth_token directly, so this step is not required.
-    console.log('Logging in to HuggingFace Hub…');
-    const loginResult = spawnSync(
-      'python3',
-      ['-m', 'huggingface_hub.commands.huggingface_cli', 'login', '--token', hfToken],
-      { stdio: 'inherit', env: pyEnv },
-    );
-    if (loginResult.status !== 0) {
-      const fallback = spawnSync('huggingface-cli', ['login', '--token', hfToken], {
-        stdio: 'inherit',
-        env: pyEnv,
-      });
-      if (fallback.status !== 0) {
-        console.warn('HuggingFace CLI login failed (huggingface-hub may not be on PATH). Continuing — token will be passed directly to the model download.');
-      }
-    }
-
-    // Step 4: Download pyannote model weights.
+    // Step 3: Download pyannote model weights.
     console.log('Downloading pyannote/speaker-diarization-3.1 model weights (this may take a few minutes)…');
     const downloadResult = spawnSync(
       'python3',
       [
         '-c',
-        `from pyannote.audio import Pipeline; Pipeline.from_pretrained('pyannote/speaker-diarization-3.1', use_auth_token='${hfToken}')`,
+        // The token comes from the environment: other programs can see a process's arguments.
+        "import os; from pyannote.audio import Pipeline; Pipeline.from_pretrained('pyannote/speaker-diarization-3.1', use_auth_token=os.environ['HF_TOKEN'])",
       ],
       {
         stdio: 'inherit',
@@ -313,20 +313,18 @@ program
       process.exit(1);
     }
 
-    // Step 5: Save token to config.
-    const stateDir = join(homedir(), '.transcribe');
-    const configPath = join(stateDir, 'config.json');
-    mkdirSync(stateDir, { recursive: true });
-    let existingConfig: Record<string, unknown> = {};
-    if (existsSync(configPath)) {
+    // Step 4: Save the token, readable only by this user. Docker passes it in from .env instead.
+    if (!(process.env['DOCKER_ENV'] === '1' && process.env['HF_TOKEN'])) {
+      ensureStateDir();
+      let existingConfig: Record<string, unknown> = {};
       try {
-        existingConfig = JSON.parse(readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
-      } catch { /* ignore */ }
+        existingConfig = JSON.parse(readFileSync(CONFIG_PATH, 'utf-8')) as Record<string, unknown>;
+      } catch { /* no config yet */ }
+      writeFileSync(CONFIG_PATH, JSON.stringify({ ...existingConfig, hf_token: hfToken }, null, 2), { mode: 0o600 });
+      chmodSync(CONFIG_PATH, 0o600); // the mode above only applies to a new file
     }
-    existingConfig['hf_token'] = hfToken;
-    writeFileSync(configPath, JSON.stringify(existingConfig, null, 2), 'utf-8');
 
-    // Step 6: Self-test — spawn sidecar, send silence, verify response.
+    // Step 5: Self-test — spawn sidecar, send silence, verify response.
     console.log('Running self-test…');
     const { PyannoteSidecar } = await import('./sidecar/manager.js');
     const sc = new PyannoteSidecar(9001, hfToken);
@@ -361,14 +359,16 @@ program
       console.log('Self-test passed.');
     } catch (err) {
       console.error('Self-test failed:', err instanceof Error ? err.message : err);
-      sc.stop();
+      await sc.stop();
       process.exit(1);
-    } finally {
-      sc.stop();
     }
+    await sc.stop();
 
     console.log('');
     console.log('Diarisation ready. Add ?diarize=true to any transcription request.');
   });
 
-program.parse(process.argv);
+program.parseAsync(process.argv).catch((err: unknown) => {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+});

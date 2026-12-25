@@ -1,0 +1,8 @@
+# For Docker Engine on Linux (not Docker Desktop). There, host.docker.internal is
+# Docker's bridge address rather than 127.0.0.1, so listen on that as well.
+# To use it, set this in .env:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.linux.yml
+services:
+  transcribe:
+    ports:
+      - "${DOCKER_BRIDGE_IP:-172.17.0.1}:${PORT:-9876}:8080"

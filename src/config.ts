@@ -1,13 +1,14 @@
 import { cosmiconfig } from 'cosmiconfig';
 import { homedir } from 'os';
 import { join } from 'path';
+import { languageCode } from './languages.js';
+import { KNOWN_MODELS, modelByName } from './models.js';
 
 export interface ServiceConfig {
   port: number;
   default_model: string;
   cache_dir: string;
   language: string;
-  device: 'auto' | 'cpu' | 'cuda' | 'coreml';
   /**
    * Model memory lifecycle:
    *  0   — ephemeral (default): dispose immediately after each request
@@ -15,40 +16,69 @@ export interface ServiceConfig {
    * -1   — persistent: never auto-dispose; requires explicit POST /models/unload
    */
   model_ttl: number;
-  /** HuggingFace token for pyannote model download (alternative to HF_TOKEN env var). */
+  /** HuggingFace token for pyannote model download. */
   hf_token?: string;
   /** Port the pyannote sidecar listens on (default: 9001). */
   sidecar_port?: number;
+  /** Extra host names the service may be reached by, or called from by a web page. */
+  allowed_hosts: string[];
 }
 
-const VALID_DEVICES = ['auto', 'cpu', 'cuda', 'coreml'] as const;
+/** A whole number of at least `min`, or undefined if the text is anything else. */
+export function wholeNumber(text: string, min: number, max = Number.MAX_SAFE_INTEGER): number | undefined {
+  const value = /^-?\d+$/.test(text.trim()) ? Number(text) : NaN;
+  return value >= min && value <= max ? value : undefined;
+}
+
+/** Settings from the environment. Unset and empty variables are left out, so they override nothing. */
+function fromEnvironment(): Partial<ServiceConfig> {
+  const read = <T>(name: string, parse: (text: string) => T | undefined, expected: string): T | undefined => {
+    const text = process.env[name];
+    if (!text) return undefined;
+    const value = parse(text);
+    if (value === undefined) throw new Error(`${name} is "${text}", but must be ${expected}.`);
+    return value;
+  };
+  const port = (text: string) => wholeNumber(text, 0, 65535);
+
+  const settings: Partial<ServiceConfig> = {
+    port: read('PORT', port, 'a port number'),
+    default_model: read('WHISPER_MODEL', t => modelByName(t)?.name, `one of ${KNOWN_MODELS.map(m => m.name).join(', ')}`),
+    cache_dir: process.env['WHISPER_CACHE_DIR'] || undefined,
+    language: read('WHISPER_LANGUAGE', languageCode, 'a language code such as en, or auto'),
+    model_ttl: read('MODEL_TTL', t => wholeNumber(t, -1), 'a number of seconds, or -1 to never unload'),
+    hf_token: process.env['HF_TOKEN'] || undefined,
+    sidecar_port: read('SIDECAR_PORT', port, 'a port number'),
+    allowed_hosts: process.env['ALLOWED_HOSTS']?.split(',').map(h => h.trim()).filter(Boolean),
+  };
+  if (!settings.allowed_hosts?.length) delete settings.allowed_hosts;
+  return Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined));
+}
 
 const DEFAULT_CONFIG: ServiceConfig = {
-  port: process.env['PORT'] ? parseInt(process.env['PORT'], 10) : 9876,
-  default_model: process.env['WHISPER_MODEL'] ?? 'whisper-medium',
-  cache_dir: process.env['WHISPER_CACHE_DIR'] ?? join(homedir(), '.transcribe', 'models'),
-  language: process.env['LANGUAGE'] ?? 'auto',
-  device: (VALID_DEVICES.includes(process.env['DEVICE'] as ServiceConfig['device'])
-    ? process.env['DEVICE']
-    : 'auto') as ServiceConfig['device'],
-  model_ttl: process.env['MODEL_TTL'] !== undefined ? parseInt(process.env['MODEL_TTL'], 10) : 0,
-  sidecar_port: process.env['SIDECAR_PORT'] ? parseInt(process.env['SIDECAR_PORT'], 10) : undefined,
+  port: 9876,
+  default_model: 'whisper-medium',
+  cache_dir: join(homedir(), '.transcribe', 'models'),
+  // The old name for WHISPER_LANGUAGE. Many Linux systems use it for their own locale settings, such
+  // as "en_GB:en", so it only counts when it is a plain language code and nothing else sets one.
+  language: languageCode(process.env['LANGUAGE'] ?? '') ?? 'auto',
+  model_ttl: 0,
+  allowed_hosts: [],
 };
 
-const CONFIG_PATH = join(homedir(), '.transcribe', 'config.json');
+export const CONFIG_PATH = join(homedir(), '.transcribe', 'config.json');
 
+/** Environment variables take precedence over the config file, which takes precedence over defaults. */
 export async function loadConfig(): Promise<ServiceConfig> {
   // Create a fresh explorer each call so cosmiconfig doesn't serve a stale cache.
   // This satisfies the requirement: model changes take effect on the next request
   // without restarting the service.
   const explorer = cosmiconfig('transcribe');
+  let file: Partial<ServiceConfig> = {};
   try {
-    const result = await explorer.load(CONFIG_PATH);
-    if (result?.config) {
-      return { ...DEFAULT_CONFIG, ...result.config };
-    }
+    file = (await explorer.load(CONFIG_PATH))?.config ?? {};
   } catch {
     // Config file absent or unreadable — use defaults.
   }
-  return { ...DEFAULT_CONFIG };
+  return { ...DEFAULT_CONFIG, ...file, ...fromEnvironment() };
 }

@@ -2,6 +2,69 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.0] — Unreleased
+
+See [Updating from 1.x](README.md#from-1x) before installing this version.
+
+### Fixed
+
+- **Text lost after a repeated word** — with word timestamps or diarisation on, any word said three or more times in a row discarded everything after it. Runs are now collapsed to two and the rest is kept, matching the plain-text path.
+- **Words with no duration dropped from the transcript** — with word timestamps on, Whisper sometimes gives a real word identical start and end times, and it was removed as a hallucination. These words now stay in `transcript`; they are still left out of the `words` array.
+- **Text duplicated in long recordings** — with word timestamps or diarisation on, audio over 20 minutes repeated about 30 seconds of transcript at each 10-minute boundary. The transcript is now built from the de-overlapped words.
+- **Uploads over 500 MB silently cut off** — these now return HTTP 413 with `code: file_too_large` instead of a transcript of the first 500 MB.
+
+- **Passages missing from recordings over 30 seconds** — without word timestamps, Whisper could give up on a 30-second stretch of audio after a word or two, losing the rest of it.
+- **Most of the text missing with word timestamps and automatic language** — the language is now worked out from the start of the recording, then used throughout.
+- **`language` always reported as `auto`** — responses now give the language that was detected.
+- **Environment variables overridden by `config.json`** — they now take precedence, as documented.
+- **Other commands not finding a service started with `start --port`.**
+- **Bad requests reported as server errors** — files that aren't audio, unknown languages, invalid numbers and missing files now return HTTP 400 with a `code`.
+- **Browser recording replacing a file chosen while recording.**
+- **Copy button doing nothing over plain HTTP**, and recording failing there without an explanation.
+- **Memory growing without limit** — data the service never used was kept for every 30 seconds of audio. The default model now peaks at about 7 GB.
+- **Server unresponsive while transcribing** — Whisper now runs in its own process, so `/health`, `/status` and the UI keep working. If it crashes or runs out of memory, that job fails and the server carries on.
+- **Long streams timing out** — `?stream=true` responses send a keep-alive comment every 15 seconds.
+- **Models left in memory after a failed job** — `model_ttl` now applies to failures too.
+- **Failed Python sidecar start blocking the queue for 2 minutes** — a sidecar that exits during startup is reported at once, with its last error line in `detail`.
+- **Duplicate sidecar processes** — requests arriving while a sidecar starts now share that start.
+- **Processes left running after shutdown** — stopping the service also stops Whisper and the diarisation sidecar.
+- **Settings in `.env` ignored by Docker Compose** — `WHISPER_MODEL`, `WHISPER_LANGUAGE` and `MODEL_TTL` now reach the service.
+- **Diarisation models lost when the container was replaced** — they are now stored in the volume.
+- **Diarisation missing from the npm package** — its Python script was left out.
+- **Failed model downloads not reported** — `GET /models` now has `download_error`, and the UI shows it. A half-finished download no longer counts as downloaded.
+
+### Changed
+
+- **Only this machine can reach the service by default** — Docker Compose publishes on `127.0.0.1`. Set `BIND_ADDRESS=0.0.0.0` to restore network access, and `PORT` to change the host port. On Docker Engine for Linux, add `docker-compose.linux.yml` so containers can still use `host.docker.internal`. Containers can also join the `local-transcribe` network.
+- **The container no longer runs as root** — volumes from 1.x need a one-time ownership change before new models can be downloaded.
+- **Docker Compose names an exact version** instead of `latest`, and sets the project name to `local-transcribe`.
+- **`LANGUAGE` is now `WHISPER_LANGUAGE`**, as many Linux systems already use `LANGUAGE`. The old name still works without Docker.
+- **The image uses Node.js 24** and leaves out development packages and other platforms' files.
+- **Model downloads no longer block transcription**, unless both need the same model.
+- **`queue_depth` in `GET /status`** counts only waiting requests, not the one being worked on.
+- **Node.js 20.9 or later is required** — Fastify 5 and the patched `sharp` need it.
+
+### Removed
+
+- **`device` setting** — it never had any effect: transcription always runs on the CPU.
+
+### Security
+
+- **Requests from other websites are refused** (HTTP 403), as are requests to unknown host names. See `ALLOWED_HOSTS`.
+- **Dependencies updated** — `npm audit` reports 0 vulnerabilities. Python packages in the image are now all pinned, in `requirements.txt`.
+- **HuggingFace token kept private during setup** — `diarize-setup` no longer passes it on a command line or shows it as you type, the saved copy is readable only by you, and `transcribe config` no longer prints it.
+- **HuggingFace token removed from `GET /health`** — `config.hf_token` is no longer included in the response.
+
+### Added
+
+- `npm test`, covering the fixes above, and a CI step that runs it.
+- **ARM images** (`linux/arm64`) alongside `linux/amd64`.
+- **Container health check.**
+- **Container memory limit** of 10 GB, set with `MEMORY_LIMIT`.
+- **Releases are tested first** — images are published from a version tag, after the tests and a real transcription pass on that image.
+
+---
+
 ## [1.2.28] — 2026-08-02
 
 ### Added

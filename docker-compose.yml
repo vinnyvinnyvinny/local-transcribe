@@ -1,14 +1,34 @@
+name: local-transcribe
+
 services:
   transcribe:
-    image: ghcr.io/vinnyvinnyvinny/local-transcribe:latest
+    # Pinned on purpose, so updating is a choice. See "Updating" in the README.
+    image: ghcr.io/vinnyvinnyvinny/local-transcribe:2.0.0
     ports:
-      - "9876:8080"
+      # Only this machine can connect, unless BIND_ADDRESS is changed.
+      # PORT in .env changes the host port; the container always uses 8080.
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-9876}:8080"
+    networks:
+      default:
+        aliases:
+          - local-transcribe
     environment:
       - HF_TOKEN=${HF_TOKEN:-}
-      - WHISPER_CACHE_DIR=/data/whisper-models
+      - WHISPER_MODEL=${WHISPER_MODEL:-whisper-medium}
+      - WHISPER_LANGUAGE=${WHISPER_LANGUAGE:-auto}
+      - MODEL_TTL=${MODEL_TTL:-0}
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
     volumes:
       - transcribe-models:/data
+    # Enough for the default model, which peaks at about 7 GB. See "Memory" in the README.
+    mem_limit: ${MEMORY_LIMIT:-10g}
+    memswap_limit: ${MEMORY_LIMIT:-10g}
     restart: unless-stopped
+
+# A fixed name, so other containers can join and call http://local-transcribe:8080.
+networks:
+  default:
+    name: local-transcribe
 
 volumes:
   transcribe-models:

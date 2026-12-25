@@ -23,3 +23,5 @@ v2-design.md
 Project Memory.md
 Local Transcription Service*.md
 test-cli.sh
+test/
+parakeet.patch

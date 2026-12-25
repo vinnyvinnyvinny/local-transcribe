@@ -14,7 +14,6 @@ export interface TranscribeOptions {
   model?: string;
   language?: string;
   cacheDir?: string;
-  device?: 'auto' | 'cpu' | 'cuda' | 'coreml';
   /** Model TTL: 0=dispose immediately, N>0=keep-warm N seconds, -1=persistent */
   modelTtl?: number;
   /** Return word-level timestamps alongside the transcript. Forbidden on whisper-tiny. */
@@ -63,6 +62,6 @@ export interface TranscriptionBackend {
   isAvailable(): Promise<boolean>;
   modelInfo(): ModelInfo;
   loadedModel(): string | null;
-  pullModel?(modelName: string, cacheDir?: string, device?: string): Promise<void>;
+  pullModel?(modelName: string, cacheDir?: string): Promise<void>;
   unload?(): Promise<void>;
 }

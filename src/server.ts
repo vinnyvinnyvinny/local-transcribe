@@ -1,11 +1,13 @@
 import Fastify from 'fastify';
 import multipart from '@fastify/multipart';
 import { Mutex } from 'async-mutex';
-import { loadConfig } from './config.js';
+import { loadConfig, wholeNumber } from './config.js';
+import { languageCode } from './languages.js';
 import { KNOWN_MODELS, modelByName, isModelDownloaded } from './models.js';
-import { WhisperBackend } from './backends/whisper.js';
+import { refusalReason } from './access.js';
+import { WhisperProcess } from './backends/whisper-process.js';
 import type { ProgressEvent } from './backends/types.js';
-import { ERR_TINY_MODEL, ERR_BUG551 } from './backends/whisper.js';
+import { ERR_BAD_AUDIO, ERR_BUG551, ERR_TINY_MODEL } from './backends/whisper.js';
 import { PyannoteSidecar } from './sidecar/manager.js';
 import { alignWordsToDiarisation } from './diarize.js';
 import { UI_HTML } from './ui.js';
@@ -21,10 +23,10 @@ try {
   version = pkg.version;
 } catch { /* ignore */ }
 
-const backend = new WhisperBackend();
+const whisperBackend = new WhisperProcess();
 const mutex = new Mutex();
 
-// Sidecar singleton — instantiated lazily on first diarize request so config is available.
+// Pyannote sidecar singleton — instantiated lazily on first diarize request.
 let sidecar: PyannoteSidecar | null = null;
 
 function getSidecar(port: number, hfToken?: string): PyannoteSidecar {
@@ -34,22 +36,53 @@ function getSidecar(port: number, hfToken?: string): PyannoteSidecar {
   return sidecar;
 }
 
-// Track in-progress model pulls so GET /models can surface them.
-const pulling = new Set<string>();
+// Jobs and downloads run side by side, except when both need the same model's files.
+let activeJob: { model: string; done: Promise<void> } | null = null;
+
+// In-progress and failed downloads, surfaced by GET /models.
+const pulls = new Map<string, Promise<void>>();
+const pullErrors = new Map<string, string>();
+const pullLock = new Mutex(); // one download at a time
+
+function startPull(name: string, download: () => Promise<void>): void {
+  pullErrors.delete(name);
+  const done = pullLock
+    .runExclusive(async () => {
+      while (activeJob?.model === name) await activeJob.done;
+      await download();
+      console.log(`[server] Pull complete: ${name}`);
+    })
+    .catch((err: unknown) => {
+      console.error(`[server] Pull failed for ${name}:`, err);
+      pullErrors.set(name, err instanceof Error ? err.message : String(err));
+    })
+    .finally(() => { pulls.delete(name); });
+  pulls.set(name, done);
+}
+
+const KEEP_ALIVE_MS = 15_000;
 
 // Global service status — updated during each transcription request.
-// Since the mutex serialises all requests, this reflects the current (or last) request state.
+// Since the mutex serialises all requests, this reflects the request being worked on.
 type ServiceStatus = { status: 'idle' } | ProgressEvent;
 let serviceStatus: ServiceStatus = { status: 'idle' };
-let pendingCount = 0;
+let waitingCount = 0;
 
 function sseEvent(data: unknown): string {
   return `data: ${JSON.stringify(data)}\n\n`;
 }
 
-export function createServer() {
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
+
+export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadBytes?: number } = {}) {
   const server = Fastify({ logger: false });
-  server.register(multipart, { limits: { fileSize: 500 * 1024 * 1024 } }); // 500 MB max
+  server.register(multipart, { limits: { fileSize: maxUploadBytes } });
+
+  server.addHook('onRequest', async (request, reply) => {
+    const { allowed_hosts } = await loadConfig();
+    const refusal = refusalReason(request.headers.host, request.headers.origin, allowed_hosts);
+    if (refusal) return reply.status(403).send({ error: refusal, code: 'forbidden' });
+  });
 
   server.get('/', async (request, reply) => {
     reply.type('text/html');
@@ -58,13 +91,16 @@ export function createServer() {
 
   server.get('/health', async () => {
     const config = await loadConfig();
+    // This endpoint is unauthenticated — never return the HuggingFace token.
+    const { hf_token: _hfToken, ...publicConfig } = config;
     const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
     const scStatus = sc.getStatus();
+
     return {
       status: 'ok',
       version,
-      loaded_model: backend.loadedModel(),
-      config,
+      loaded_model: whisperBackend.loadedModel(),
+      config: publicConfig,
       diarization: {
         available: scStatus === 'ready',
         status: scStatus,
@@ -74,111 +110,99 @@ export function createServer() {
   });
 
   server.get('/status', async () => {
-    return { ...serviceStatus, queue_depth: pendingCount };
+    return { ...serviceStatus, queue_depth: waitingCount };
   });
 
   server.get('/models', async () => {
     const config = await loadConfig();
-    const loadedModel = backend.loadedModel();
+    const loadedModel = whisperBackend.loadedModel();
     const models = KNOWN_MODELS.map(m => ({
       name: m.name,
       size_mb: m.size_mb,
       downloaded: isModelDownloaded(m, config.cache_dir),
-      downloading: pulling.has(m.name),
+      downloading: pulls.has(m.name),
+      download_error: pullErrors.get(m.name) ?? null,
       loaded: m.name === loadedModel,
     }));
     return { default: config.default_model, models };
   });
 
   server.post('/models/unload', async (request, reply) => {
-    const loadedModel = backend.loadedModel();
+    // Wait for the current job rather than pulling the model out from under it.
+    const loadedModel = await mutex.runExclusive(async () => {
+      const loaded = whisperBackend.loadedModel();
+      if (loaded) await whisperBackend.unload();
+      return loaded;
+    });
     if (!loadedModel) {
       return reply.status(200).send({ status: 'not_loaded', message: 'No model is currently loaded.' });
     }
-    if (typeof backend.unload !== 'function') {
-      return reply.status(501).send({ error: 'Active backend does not support unloading.' });
-    }
-    await backend.unload();
     return { status: 'unloaded', model: loadedModel };
   });
 
   server.post('/models/:name/pull', async (request, reply) => {
-    const { name } = request.params as { name: string };
-    const known = modelByName(name);
-    if (!known) {
-      return reply.status(404).send({ error: `Unknown model: ${name}` });
-    }
-
-    if (pulling.has(name)) {
-      return reply.status(202).send({ status: 'already_downloading', model: name });
-    }
-
+    const { name: requested } = request.params as { name: string };
     const config = await loadConfig();
 
+    const known = modelByName(requested);
+    if (!known) {
+      return reply.status(404).send({ error: `Unknown model: ${requested}` });
+    }
+    const { name } = known;
+    if (pulls.has(name)) {
+      return reply.status(202).send({ status: 'already_downloading', model: name });
+    }
     if (isModelDownloaded(known, config.cache_dir)) {
       return reply.status(200).send({ status: 'already_downloaded', model: name });
     }
 
-    if (typeof backend.pullModel !== 'function') {
-      return reply.status(501).send({ error: 'Active backend does not support model pulling.' });
-    }
-
-    pulling.add(name);
-    // Download in background — acquire mutex so it doesn't overlap with transcription.
-    setImmediate(async () => {
-      const release = await mutex.acquire();
-      try {
-        await backend.pullModel!(name, config.cache_dir, config.device);
-        console.log(`[server] Pull complete: ${name}`);
-      } catch (err) {
-        console.error(`[server] Pull failed for ${name}:`, err);
-      } finally {
-        pulling.delete(name);
-        release();
-      }
-    });
-
+    startPull(name, () => whisperBackend.pullModel(known.name, config.cache_dir));
     return reply.status(202).send({ status: 'downloading', model: name });
   });
 
   server.post('/transcribe', async (request, reply) => {
+    const noFile = () => reply.status(400).send({
+      error: 'No audio file provided. Send it as multipart form data, e.g. curl -F "audio=@file.mp3".',
+      code: 'no_file',
+    });
+    if (!request.isMultipart()) return noFile();
     const data = await request.file();
-    if (!data) {
-      return reply.status(400).send({ error: 'No audio file provided' });
-    }
+    if (!data) return noFile();
 
     const config = await loadConfig();
 
     // Per-request overrides via query params
-    const query = request.query as Record<string, string>;
-    const modelName = query['model'] ?? config.default_model;
-    const language = query['language'] ?? config.language;
+    // A parameter given twice arrives as a list; use the last, as if it replaced the others.
+    const query = Object.fromEntries(Object.entries(request.query as Record<string, string | string[]>)
+      .map(([key, value]) => [key, Array.isArray(value) ? value.at(-1)! : value])) as Record<string, string>;
+    const invalid = (parameter: string, expected: string) => reply.status(400).send({
+      error: `Invalid ${parameter}: "${query[parameter] || 'from config.json'}". It must be ${expected}.`,
+      code: 'invalid_parameter',
+    });
+    const language = languageCode(query['language'] || config.language);
+    if (!language) return invalid('language', 'a language code such as en, or auto');
     const wantsStream = query['stream'] === 'true';
     const wantsWordTimestamps = query['timestamps'] === 'word';
     const wantsDiarize = query['diarize'] === 'true';
-    const numSpeakersRaw = query['num_speakers'] !== undefined ? parseInt(query['num_speakers'], 10) : undefined;
-    const numSpeakers = numSpeakersRaw !== undefined && !isNaN(numSpeakersRaw) ? numSpeakersRaw : undefined;
-    const ttlOverride = query['model_ttl'] !== undefined ? parseInt(query['model_ttl'], 10) : undefined;
-    const modelTtl = ttlOverride !== undefined && !isNaN(ttlOverride) ? ttlOverride : config.model_ttl;
+    const numSpeakers = query['num_speakers'] ? wholeNumber(query['num_speakers'], 1) : undefined;
+    if (query['num_speakers'] && numSpeakers === undefined) return invalid('num_speakers', 'a whole number of at least 1');
+    const modelTtl = query['model_ttl'] ? wholeNumber(query['model_ttl'], -1) : config.model_ttl;
+    if (modelTtl === undefined) return invalid('model_ttl', 'a number of seconds, or -1 to never unload');
 
-    const known = modelByName(modelName);
-    if (!known) {
-      return reply.status(400).send({ error: `Unknown model: ${modelName}. Use GET /models to list available models.` });
+    const requestedModel = query['model'] || config.default_model;
+    const modelName = modelByName(requestedModel)?.name;
+    if (!modelName) {
+      return reply.status(400).send({ error: `Unknown model: ${requestedModel}. Use GET /models to list available models.` });
     }
-
-    // Word timestamps: reject tiny model before queuing — no point holding up the queue.
     if ((wantsWordTimestamps || wantsDiarize) && modelName === 'whisper-tiny') {
       return reply.status(400).send({
         error: 'whisper-tiny does not support word-level timestamps. Use whisper-base or larger.',
         code: 'model_too_small',
       });
     }
-
-    // Diarisation readiness check — before queuing to give instant 503 feedback.
     if (wantsDiarize) {
-      const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
-      const scStatus = sc.getStatus();
-      // Only block on states that won't resolve by ensureReady().
+      const scStatus = getSidecar(config.sidecar_port ?? 9001, config.hf_token).getStatus();
+      // Only refuse early for problems that starting the sidecar cannot fix.
       if (scStatus === 'python_missing' || scStatus === 'token_missing') {
         return reply.status(503).send({
           error: 'Diarisation is not set up. Run: transcribe diarize-setup',
@@ -190,6 +214,13 @@ export function createServer() {
     const chunks: Buffer[] = [];
     for await (const chunk of data.file) {
       chunks.push(chunk);
+    }
+    // The multipart parser cuts the stream off at the limit without raising an error here.
+    if (data.file.truncated) {
+      return reply.status(413).send({
+        error: `Audio file is too large. The maximum is ${Math.floor(maxUploadBytes / (1024 * 1024))} MB.`,
+        code: 'file_too_large',
+      });
     }
     const audioBuffer = Buffer.concat(chunks);
 
@@ -208,14 +239,6 @@ export function createServer() {
       }
     }
 
-    // Update global status so polling clients (GET /status) see the queued state
-    // before the mutex blocks this request.
-    if (mutex.isLocked()) {
-      serviceStatus = { status: 'queued' };
-    }
-
-    pendingCount++;
-
     const emit = (event: ProgressEvent) => {
       serviceStatus = event;
       if (wantsStream) {
@@ -223,106 +246,85 @@ export function createServer() {
       }
     };
 
+    // Comments are ignored by SSE clients, but stop idle timeouts during long silent stretches.
+    const keepAlive = wantsStream
+      ? setInterval(() => reply.raw.write(': keep-alive\n\n'), KEEP_ALIVE_MS)
+      : undefined;
+
+    /** Send the final response, as the last SSE event or as plain JSON. */
+    const respond = (code: number, payload: object) => {
+      if (!wantsStream) return reply.status(code).send(payload);
+      reply.raw.write(sseEvent({ status: code === 200 ? 'complete' : 'error', ...payload }));
+      reply.raw.end();
+      return reply;
+    };
+
+    waitingCount++;
     const release = await mutex.acquire();
+    waitingCount--;
+
+    let jobDone!: () => void;
     try {
-      // Diarisation: ensureReady() may take up to 30s on first call (sidecar cold start).
-      // GET /health reflects "starting" status during this window.
-      if (wantsDiarize) {
-        const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
+      await pulls.get(modelName);
+      activeJob = { model: modelName, done: new Promise(resolve => { jobDone = resolve; }) };
+
+      const sc = wantsDiarize ? getSidecar(config.sidecar_port ?? 9001, config.hf_token) : null;
+      if (sc) {
         try {
           await sc.ensureReady();
         } catch (err) {
-          const scStatus = sc.getStatus();
-          serviceStatus = { status: 'idle' };
-          const errReply = {
-            error: `Diarisation is not set up. Run: transcribe diarize-setup`,
-            diarization_status: scStatus,
-          };
-          if (wantsStream) { reply.raw.write(sseEvent({ status: 'error', ...errReply })); reply.raw.end(); return reply; }
-          return reply.status(503).send(errReply);
+          return respond(503, {
+            error: 'Diarisation could not start. If you have not set it up yet, run: transcribe diarize-setup',
+            detail: err instanceof Error ? err.message : String(err),
+            diarization_status: sc.getStatus(),
+          });
         }
       }
 
-      // Diarisation forces word timestamps internally.
-      const needsWordTimestamps = wantsWordTimestamps || wantsDiarize;
-
-      const result = await backend.transcribe(audioBuffer, {
+      const result = await whisperBackend.transcribe(audioBuffer, {
         model: modelName,
         language,
         cacheDir: config.cache_dir,
-        device: config.device,
         modelTtl,
-        wordTimestamps: needsWordTimestamps,
+        wordTimestamps: wantsWordTimestamps || wantsDiarize,
         onProgress: emit,
       });
+      if (!sc || !result.words?.length) return respond(200, result);
 
-      // Diarisation: call sidecar and align words to speaker segments.
-      if (wantsDiarize && result.words && result.words.length > 0) {
-        const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
-        const diarizeResult = await sc.diarize(audioBuffer, numSpeakers);
-        const includeWords = wantsWordTimestamps; // only include words[] in segments if user also asked for timestamps
-        const alignedSegments = alignWordsToDiarisation(result.words, diarizeResult.segments, includeWords);
+      const diarizeResult = await sc.diarize(audioBuffer, numSpeakers);
+      return respond(200, {
+        ...result,
+        segments: alignWordsToDiarisation(result.words, diarizeResult.segments, wantsWordTimestamps),
+        speakers_detected: diarizeResult.speakers_detected,
+      });
 
-        const diarizedResult = {
-          segments: alignedSegments,
-          speakers_detected: diarizeResult.speakers_detected,
-          duration_ms: result.duration_ms,
-          model_used: result.model_used,
-          language: result.language,
-          ...(result.timestamp_note ? { timestamp_note: result.timestamp_note } : {}),
-          ...(result.segmented ? { segmented: result.segmented } : {}),
-        };
-
-        serviceStatus = { status: 'idle' };
-        if (wantsStream) {
-          reply.raw.write(sseEvent({ status: 'complete', ...diarizedResult }));
-          reply.raw.end();
-          return reply;
-        }
-        return diarizedResult;
-      }
-
-      serviceStatus = { status: 'idle' };
-
-      if (wantsStream) {
-        reply.raw.write(sseEvent({ status: 'complete', ...result }));
-        reply.raw.end();
-        return reply;
-      }
-      return result;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (message.startsWith(ERR_BAD_AUDIO)) {
+        return respond(400, { error: message.replace(ERR_BAD_AUDIO + ' ', ''), code: 'invalid_audio' });
+      }
       console.error('[server] Transcription error:', err);
-
-      serviceStatus = { status: 'idle' };
 
       // Word timestamp specific errors — surfaced with distinct codes.
       if (message.startsWith(ERR_TINY_MODEL)) {
-        const errPayload = { error: message.replace(ERR_TINY_MODEL + ' ', ''), code: 'model_too_small' };
-        if (wantsStream) { reply.raw.write(sseEvent({ status: 'error', ...errPayload })); reply.raw.end(); return reply; }
-        return reply.status(400).send(errPayload);
+        return respond(400, { error: message.replace(ERR_TINY_MODEL + ' ', ''), code: 'model_too_small' });
       }
       if (message.startsWith(ERR_BUG551)) {
-        const errPayload = { error: message.replace(ERR_BUG551 + ' ', ''), code: 'timestamp_error' };
-        if (wantsStream) { reply.raw.write(sseEvent({ status: 'error', ...errPayload })); reply.raw.end(); return reply; }
-        return reply.status(500).send(errPayload);
+        return respond(500, { error: message.replace(ERR_BUG551 + ' ', ''), code: 'timestamp_error' });
       }
-
-      if (wantsStream) {
-        reply.raw.write(sseEvent({ status: 'error', error: message }));
-        reply.raw.end();
-        return reply;
-      }
+      if (wantsStream) return respond(500, { error: message });
 
       if (message.includes('offline') || message.includes('ENOTFOUND') || message.includes('ECONNREFUSED')) {
-        return reply.status(503).send({
+        return respond(503, {
           error: 'Model not downloaded and network is unavailable. Download the model first with: transcribe pull ' + modelName,
         });
       }
-
-      return reply.status(500).send({ error: 'Transcription failed', detail: message });
+      return respond(500, { error: 'Transcription failed', detail: message });
     } finally {
-      pendingCount--;
+      clearInterval(keepAlive);
+      serviceStatus = { status: 'idle' };
+      activeJob = null;
+      jobDone?.();
       release();
     }
   });
@@ -335,15 +337,20 @@ export async function startServer(port?: number): Promise<void> {
   const listenPort = port ?? config.port;
   const server = createServer();
 
-  // Shut down sidecar on server close.
-  server.addHook('onClose', async () => {
-    if (sidecar) {
-      sidecar.stop();
-    }
-  });
+  // Take the child processes down too — otherwise they keep running and hold their ports.
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    console.log('[server] Shutting down');
+    await Promise.all([whisperBackend.unload(), sidecar?.stop()]);
+    process.exit(0);
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 
-  // In Docker environments bind to all interfaces; otherwise loopback only.
-  const host = process.env['DOCKER_ENV'] === '1' || process.env['HOST'] === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1';
+  // A container must listen on all interfaces for its published port to work; otherwise loopback only.
+  const host = process.env['HOST'] || (process.env['DOCKER_ENV'] === '1' ? '0.0.0.0' : '127.0.0.1');
   await server.listen({ port: listenPort, host });
   console.log(`[server] Transcription service listening on http://${host}:${listenPort}`);
 }
