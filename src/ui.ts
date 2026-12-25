@@ -1,3 +1,5 @@
+import { LANGUAGES } from './languages.js';
+
 export const UI_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -525,7 +527,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 </div>
 <script>
 (function() {
-  var blob = null, recorder = null, chunks = [], interval = null, secs = 0, transcript = '';
+  var blob = null, recorder = null, discarded = false, chunks = [], interval = null, secs = 0, transcript = '';
   var modelsPollingFast = false, modelsTimer = null;
 
   var dropZone        = document.getElementById('dropZone');
@@ -580,29 +582,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
   });
 
   // Full Whisper language list, sorted A-Z
-  var LANGS = [
-    ['af','Afrikaans'],['sq','Albanian'],['am','Amharic'],['ar','Arabic'],['hy','Armenian'],
-    ['as','Assamese'],['az','Azerbaijani'],['ba','Bashkir'],['eu','Basque'],['be','Belarusian'],
-    ['bn','Bengali'],['bs','Bosnian'],['br','Breton'],['bg','Bulgarian'],['my','Burmese'],
-    ['ca','Catalan'],['zh','Chinese'],['hr','Croatian'],['cs','Czech'],['da','Danish'],
-    ['nl','Dutch'],['en','English'],['et','Estonian'],['fo','Faroese'],['fi','Finnish'],
-    ['fr','French'],['gl','Galician'],['ka','Georgian'],['de','German'],['el','Greek'],
-    ['gu','Gujarati'],['ht','Haitian Creole'],['ha','Hausa'],['haw','Hawaiian'],['he','Hebrew'],
-    ['hi','Hindi'],['hu','Hungarian'],['is','Icelandic'],['id','Indonesian'],['it','Italian'],
-    ['ja','Japanese'],['jw','Javanese'],['kn','Kannada'],['kk','Kazakh'],['km','Khmer'],
-    ['ko','Korean'],['lo','Lao'],['la','Latin'],['lv','Latvian'],['ln','Lingala'],
-    ['lt','Lithuanian'],['lb','Luxembourgish'],['mk','Macedonian'],['mg','Malagasy'],['ms','Malay'],
-    ['ml','Malayalam'],['mt','Maltese'],['mi','Maori'],['mr','Marathi'],['mn','Mongolian'],
-    ['ne','Nepali'],['no','Norwegian'],['nn','Nynorsk'],['oc','Occitan'],['ps','Pashto'],
-    ['fa','Persian'],['pl','Polish'],['pt','Portuguese'],['pa','Punjabi'],['ro','Romanian'],
-    ['ru','Russian'],['sa','Sanskrit'],['sr','Serbian'],['sn','Shona'],['sd','Sindhi'],
-    ['si','Sinhala'],['sk','Slovak'],['sl','Slovenian'],['so','Somali'],['es','Spanish'],
-    ['su','Sundanese'],['sw','Swahili'],['sv','Swedish'],['tl','Tagalog'],['tg','Tajik'],
-    ['ta','Tamil'],['tt','Tatar'],['te','Telugu'],['th','Thai'],['bo','Tibetan'],
-    ['tr','Turkish'],['tk','Turkmen'],['uk','Ukrainian'],['ur','Urdu'],['uz','Uzbek'],
-    ['vi','Vietnamese'],['cy','Welsh'],['yi','Yiddish'],['yo','Yoruba']
-  ];
-
+  var LANGS = ${JSON.stringify(LANGUAGES)};
   var langActiveIdx = -1;
 
   function buildLangDrop(filter) {
@@ -874,7 +854,14 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
       } else {
         var dlBtn = document.createElement('button');
         dlBtn.className = 'btn-dl';
-        dlBtn.textContent = 'Download';
+        dlBtn.textContent = m.download_error ? 'Retry' : 'Download';
+        if (m.download_error) {
+          var failed = document.createElement('span');
+          failed.className = 'badge';
+          failed.textContent = 'Download failed';
+          failed.title = m.download_error;
+          statusEl.appendChild(failed);
+        }
         (function(name) {
           dlBtn.addEventListener('click', function() { pullModel(name); });
         }(m.name));
@@ -959,28 +946,41 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
     e.preventDefault();
     dropZone.classList.remove('over');
     var f = e.dataTransfer.files[0];
-    if (f) { stopRec(); setReady(f, f.name, f.size); }
+    if (f) { stopRec(); setReady(f, f.name, f.size); pollHealth(); }
   });
   fileInput.addEventListener('change', function() {
     var f = fileInput.files[0];
-    if (f) { stopRec(); setReady(f, f.name, f.size); }
+    if (f) { stopRec(); setReady(f, f.name, f.size); pollHealth(); }
   });
 
   recBtn.addEventListener('click', function() {
     if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+    clearErr();
+    if (!navigator.mediaDevices) {
+      // Browsers hide the microphone from pages that are not secure.
+      showErr('Your browser only allows recording over HTTPS or on this computer (http://localhost). You can still choose an audio file.');
+      return;
+    }
+    var chosenBefore = blob;
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function(stream) {
+      if (blob !== chosenBefore) { // a file was chosen while the browser was asking for permission
+        stream.getTracks().forEach(function(t) { t.stop(); });
+        return;
+      }
       chunks = []; secs = 0;
       recorder = new MediaRecorder(stream);
       recorder.ondataavailable = function(e) { if (e.data.size > 0) chunks.push(e.data); };
       recorder.onstop = function() {
-        var b = new Blob(chunks, { type: 'audio/webm' });
         stream.getTracks().forEach(function(t) { t.stop(); });
         clearInterval(interval);
+        if (discarded) return;
+        var b = new Blob(chunks, { type: 'audio/webm' });
         recBtn.className = 'btn btn-record';
         recTxt.textContent = 'Record Again';
         timer.textContent = '';
         setReady(b, 'Recording (' + fmt(secs) + ')', b.size);
       };
+      discarded = false;
       recorder.start(200);
       dropZone.className = 'drop-zone';
       dropTitle.textContent = 'Recording\\u2026';
@@ -989,12 +989,16 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
       recBtn.className = 'btn btn-record active';
       recTxt.textContent = 'Stop Recording';
       interval = setInterval(function() { secs++; timer.textContent = fmt(secs); }, 1000);
-    }).catch(function() {
-      showErr('Microphone access denied. Please allow microphone access in your browser and try again.');
+    }).catch(function(e) {
+      showErr(e.name === 'NotFoundError'
+        ? 'No microphone found.'
+        : 'Microphone access denied. Please allow microphone access in your browser and try again.');
     });
   });
 
+  // Drops a recording in progress, because a file was chosen instead.
   function stopRec() {
+    discarded = true;
     if (recorder && recorder.state === 'recording') { recorder.stop(); }
     clearInterval(interval);
     recBtn.className = 'btn btn-record';
@@ -1206,11 +1210,27 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 
   copyBtn.addEventListener('click', function() {
     if (!transcript) return;
-    navigator.clipboard.writeText(transcript).then(function() {
+    copyText(transcript).then(function() {
       copyBtn.textContent = 'Copied!';
       setTimeout(function() { copyBtn.textContent = 'Copy'; }, 1500);
+    }).catch(function() {
+      showErr('Could not copy. Select the text and copy it, or use Download.');
     });
   });
+
+  function copyText(text) {
+    if (navigator.clipboard) return navigator.clipboard.writeText(text);
+    // Browsers hide the clipboard from pages that are not secure, but the older way still works.
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    var copied = document.execCommand('copy');
+    document.body.removeChild(area);
+    return copied ? Promise.resolve() : Promise.reject(new Error('copy failed'));
+  }
 
   downloadBtn.addEventListener('click', function() {
     if (!transcript) return;

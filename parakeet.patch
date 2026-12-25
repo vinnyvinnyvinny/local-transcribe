@@ -1,0 +1,1749 @@
+Unreleased Parakeet backend, removed on 2026-12-25 before the first release that would have included it.
+Restore it with: patch -p1 < parakeet.patch
+The code applies to the current files. Its old image is added as Dockerfile.parakeet and still has to be merged
+into Dockerfile and docker-compose.yml: it uses newer, untested PyTorch versions and keeps models in /data/models.
+Known problems are still to be fixed: audio is not converted to WAV, speaker labels never start Pyannote,
+speaker text has no spaces, RNNT word timings import a missing NeMo function, and the 10-minute limit
+includes the model download.
+
+diff -ruN a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md	2026-12-25 20:51:59.946447707 +0000
++++ b/CHANGELOG.md	2026-12-25 20:54:56.336517173 +0000
+@@ -32,6 +32,8 @@
+ - **Diarisation models lost when the container was replaced** — they are now stored in the volume.
+ - **Diarisation missing from the npm package** — its Python script was left out.
+ - **Failed model downloads not reported** — `GET /models` now has `download_error`, and the UI shows it. A half-finished download no longer counts as downloaded.
++- **Processes left running after shutdown** — stopping the service also stops Whisper and both sidecars.
++- **Failed model downloads not reported** — `GET /models` now has `download_error`, and the UI and `transcribe pull` show it. A half-finished download no longer counts as downloaded.
+ 
+ ### Changed
+ 
+@@ -53,6 +55,7 @@
+ - **Requests from other websites are refused** (HTTP 403), as are requests to unknown host names. See `ALLOWED_HOSTS`.
+ - **Dependencies updated** — `npm audit` reports 0 vulnerabilities. Python packages in the image are now all pinned, in `requirements.txt`.
+ - **HuggingFace token kept private during setup** — `diarize-setup` no longer passes it on a command line or shows it as you type, the saved copy is readable only by you, and `transcribe config` no longer prints it.
++- **Dependencies updated** — `npm audit` reports 0 vulnerabilities.
+ - **HuggingFace token removed from `GET /health`** — `config.hf_token` is no longer included in the response.
+ 
+ ### Added
+diff -ruN a/Dockerfile.parakeet b/Dockerfile.parakeet
+--- a/Dockerfile.parakeet	1970-01-01 01:00:00.000000000 +0100
++++ b/Dockerfile.parakeet	2026-12-25 20:54:56.370529086 +0000
+@@ -0,0 +1,64 @@
++# Stage 1: Python deps
++FROM python:3.11-slim AS python-deps
++# PyTorch 2.8.0 + NeMo 2.3.0 combination — tested and pinned per D004 (version regression risk).
++# CPU-only wheels: ~2 GB smaller than CUDA builds; sufficient for CPU-only inference.
++# Upgrade path: bump all three versions together and re-run the VG-01 Pyannote regression test.
++RUN pip install --no-cache-dir \
++    --index-url https://download.pytorch.org/whl/cpu \
++    "torch==2.8.0" \
++    "torchaudio==2.8.0"
++# NeMo ASR for Parakeet backend (RNNT/TDT/CTC variants).
++# nemo-toolkit pulls in a large dep tree — pinned to avoid silent breakage on rebuild.
++RUN pip install --no-cache-dir \
++    "nemo_toolkit[asr]==2.3.0"
++# Pyannote for speaker diarisation + shared FastAPI/uvicorn runtime.
++RUN pip install --no-cache-dir \
++    "pyannote.audio>=3.0,<4.0" \
++    "huggingface_hub>=0.22,<0.27" \
++    fastapi \
++    "uvicorn[standard]" \
++    python-multipart
++# huggingface_hub pin: <0.22 breaks NeMo (missing snapshot_download API);
++# >=0.27 risks breaking Pyannote's model loader. Window validated 2026-09.
++# Also: import path is huggingface_hub (not huggingface.hub) — don't let
++# auto-complete or docs for the old name send you down the wrong path.
++
++# Stage 2: Node build
++FROM node:20-slim AS node-build
++WORKDIR /app
++COPY package*.json ./
++RUN npm ci
++COPY . .
++RUN npm run build
++
++# Stage 3: Final image
++FROM node:20-slim
++WORKDIR /app
++# System deps — ffmpeg for audio format support, python3 for sidecars
++RUN apt-get update && apt-get install -y --no-install-recommends \
++    python3 python3-pip ffmpeg \
++    && rm -rf /var/lib/apt/lists/*
++# Copy Python packages from stage 1
++COPY --from=python-deps /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
++COPY --from=python-deps /usr/local/bin/uvicorn /usr/local/bin/uvicorn
++# Copy built app
++COPY --from=node-build /app/dist ./dist
++COPY --from=node-build /app/node_modules ./node_modules
++COPY --from=node-build /app/package.json ./
++# Bundle sidecar server scripts into the dist directory
++COPY src/sidecar/server.py ./dist/sidecar/server.py
++COPY src/sidecar/parakeet_server.py ./dist/sidecar/parakeet_server.py
++# Make packages installed from python:3.11-slim discoverable by the Debian system Python.
++# Debian's python3 searches dist-packages, not site-packages; PYTHONPATH bridges the gap.
++ENV PYTHONPATH=/usr/local/lib/python3.11/site-packages
++# Unified model cache under /data/models — picked up by HuggingFace hub (NeMo + Pyannote)
++# and the Node.js cache_dir config (Xenova Whisper). Mount this volume for model persistence.
++ENV HF_HUB_CACHE=/data/models
++ENV WHISPER_CACHE_DIR=/data/models
++ENV PYANNOTE_CACHE_DIR=/data/models
++ENV DOCKER_ENV=1
++ENV PORT=8080
++# Default backend: Whisper. Set TRANSCRIPTION_BACKEND=parakeet to switch at runtime.
++ENV TRANSCRIPTION_BACKEND=whisper
++EXPOSE 8080
++CMD ["node", "dist/index.js"]
+diff -ruN a/.dockerignore b/.dockerignore
+--- a/.dockerignore	2026-12-25 17:05:02.389659911 +0000
++++ b/.dockerignore	2026-12-25 20:54:56.347007068 +0000
+@@ -4,5 +4,3 @@
+ .env.*
+ *.log
+ .git
+-parakeet.patch
+-*.tgz
+diff -ruN a/.env.example b/.env.example
+--- a/.env.example	2026-12-25 19:38:24.985951426 +0000
++++ b/.env.example	2026-12-25 20:54:56.345125401 +0000
+@@ -48,3 +48,28 @@
+ # Where Whisper model files are stored when running without Docker.
+ # With Docker they are always in the transcribe-models volume.
+ #WHISPER_CACHE_DIR=~/.transcribe/models
++# Where Whisper model files are stored inside the container.
++# Maps to the transcribe-models Docker volume — change only if you mount elsewhere.
++#WHISPER_CACHE_DIR=/data/whisper-models
++
++# ── Parakeet backend ──────────────────────────────────────────────────────────
++# Enables the NVIDIA Parakeet ASR backend (requires Python + NeMo in the container).
++# Set to "parakeet" to make Parakeet the default backend; "whisper" is the default.
++#TRANSCRIPTION_BACKEND=whisper
++
++# Default Parakeet model when ?model= is not specified.
++# Options: parakeet-tdt-0.6b (default, word timestamps + diarisation)
++#          parakeet-rnnt-0.6b (word timestamps + diarisation)
++#          parakeet-ctc-0.6b  (text only, fastest, no timestamps or diarisation)
++#PARAKEET_MODEL=parakeet-tdt-0.6b
++
++# Start the Parakeet sidecar at container boot rather than on first request.
++# Eliminates the cold-start delay (~30-90 s) for the first transcription.
++# Costs ~2.4 GB VRAM / RAM even when idle.
++#PARAKEET_PREWARM=false
++
++# Internal port for the Parakeet Python sidecar. Change only if 9002 conflicts.
++#PARAKEET_PORT=9002
++
++# Memory note: running Parakeet alongside Pyannote diarisation requires ≥6 GB system RAM.
++# GPU users: allocate ≥5 GB VRAM for simultaneous Parakeet inference + Pyannote diarisation.
+diff -ruN a/.npmignore b/.npmignore
+--- a/.npmignore	2026-12-25 17:05:02.389659911 +0000
++++ b/.npmignore	2026-12-25 20:54:56.349051316 +0000
+@@ -24,4 +24,3 @@
+ Local Transcription Service*.md
+ test-cli.sh
+ test/
+-parakeet.patch
+diff -ruN a/README.md b/README.md
+--- a/README.md	2026-12-25 20:51:59.945999292 +0000
++++ b/README.md	2026-12-25 20:54:56.342013242 +0000
+@@ -79,9 +79,10 @@
+ 
+ | Parameter | Values | Effect |
+ |---|---|---|
+-| ?model=whisper-medium | tiny, base, small, medium, large | Accuracy vs speed |
+-| ?timestamps=word | word | Word-level timing (whisper-base or larger) |
+-| ?diarize=true | true | Speaker identification (requires setup) |
++| ?model=whisper-medium | base, small, medium, large-v3, parakeet-* | Accuracy vs speed |
++| ?backend=whisper | whisper, parakeet | Transcription engine (overrides default) |
++| ?timestamps=word | word | Word-level timing (Whisper; Parakeet TDT/RNNT) |
++| ?diarize=true | true | Speaker identification (requires setup; Parakeet CTC unsupported) |
+ | ?num_speakers=2 | integer | Speaker count hint (improves accuracy) |
+ 
+ ## Examples
+@@ -247,6 +248,39 @@
+ 
+ Combine with `?timestamps=word` to get per-word timing inside each speaker turn.
+ 
++## Parakeet backend (NVIDIA NeMo)
++
++The service supports a second transcription engine: **NVIDIA Parakeet**, a high-accuracy English ASR model based on the FastConformer architecture. It runs alongside Whisper — you can switch backends per-request or set a default.
++
++**Enable via environment variable** (add to `.env`):
++```
++TRANSCRIPTION_BACKEND=parakeet
++```
++
++**Or select per-request:**
++```bash
++curl -X POST "http://localhost:9876/transcribe?backend=parakeet" \
++  -F "audio=@recording.mp3"
++```
++
++**Parakeet models** (download with `transcribe pull <name>`):
++
++| Model | Size | Timestamps | Diarisation | Notes |
++|---|---|---|---|---|
++| `parakeet-tdt-0.6b` | 2.4 GB | Word-level | Yes | Default; best balance |
++| `parakeet-rnnt-0.6b` | 2.4 GB | Word-level | Yes | Alternative variant |
++| `parakeet-ctc-0.6b` | 2.4 GB | None | No | Fastest; English text only |
++
++**Memory requirements:**
++- CPU-only: **≥6 GB RAM** when Parakeet and Pyannote diarisation run simultaneously
++- GPU: **≥5 GB VRAM** for simultaneous Parakeet inference + Pyannote diarisation
++
++**Cold-start:** Parakeet loads on first request (~30–90 s). Set `PARAKEET_PREWARM=true` to start it at container boot instead.
++
++Parakeet is English-only. Use Whisper for multilingual audio.
++
++---
++
+ ## Configuration
+ 
+ Set via environment variables — add them to your `.env` file (Docker Compose) or pass with `docker run -e`:
+@@ -265,6 +299,11 @@
+ | `WHISPER_CACHE_DIR` | `~/.transcribe/models` | Where Whisper models are stored without Docker. With Docker they are in the `transcribe-models` volume |
+ 
+ All settings can also be set in `~/.transcribe/config.json` (npm installs) — environment variables take precedence. An invalid environment variable stops the service from starting, with a message saying which one.
++| `WHISPER_CACHE_DIR` | `/data/whisper-models` | Path inside the container where Whisper models are cached |
++| `TRANSCRIPTION_BACKEND` | `whisper` | Default transcription backend: `whisper` or `parakeet` |
++| `PARAKEET_MODEL` | `parakeet-tdt-0.6b` | Default Parakeet model (ignored when backend is whisper) |
++| `PARAKEET_PREWARM` | `false` | Start the Parakeet sidecar at boot to eliminate cold-start delay |
++| `PARAKEET_PORT` | `9002` | Internal port for the Parakeet Python sidecar |
+ 
+ ## Memory
+ 
+@@ -405,6 +444,8 @@
+ 
+ ## Models
+ 
++**Whisper models** (multilingual):
++
+ | Model | Size | Speed | Accuracy |
+ |---|---|---|---|
+ | whisper-tiny | 75 MB | Fastest | Good |
+@@ -413,7 +454,15 @@
+ | whisper-medium | 1.5 GB | Slower | Great (default) |
+ | whisper-large | 3 GB | Slowest | Best |
+ 
+-Pre-download a model before first use: `transcribe pull whisper-medium`
++**Parakeet models** (English only — requires `TRANSCRIPTION_BACKEND=parakeet`):
++
++| Model | Size | Timestamps | Diarisation |
++|---|---|---|---|
++| parakeet-tdt-0.6b | 2.4 GB | Word-level | Yes (default) |
++| parakeet-rnnt-0.6b | 2.4 GB | Word-level | Yes |
++| parakeet-ctc-0.6b | 2.4 GB | None | No |
++
++Pre-download a model before first use: `transcribe pull parakeet-tdt-0.6b`
+ 
+ ## Long audio (>20 min)
+ 
+diff -ruN a/src/backends/parakeet.ts b/src/backends/parakeet.ts
+--- a/src/backends/parakeet.ts	1970-01-01 01:00:00.000000000 +0100
++++ b/src/backends/parakeet.ts	2026-12-25 20:54:56.358734860 +0000
+@@ -0,0 +1,96 @@
++import type { TranscriptionBackend, TranscribeOptions, TranscriptResult, ModelInfo } from './types.js';
++import type { ParakeetSidecar } from '../sidecar/parakeet.js';
++import type { PyannoteSidecar } from '../sidecar/manager.js';
++import { PARAKEET_MODELS, parakeetModelByName, defaultParakeetModel } from '../models.js';
++import { alignWordsToDiarisation } from '../diarize.js';
++
++export class ParakeetBackend implements TranscriptionBackend {
++  private currentModel: string | null = null;
++
++  constructor(
++    private sidecar: ParakeetSidecar,
++    private pyannote: PyannoteSidecar,
++  ) {}
++
++  async isAvailable(): Promise<boolean> {
++    return this.sidecar.getStatus() === 'ready';
++  }
++
++  modelInfo(): ModelInfo {
++    const model = this.currentModel ? parakeetModelByName(this.currentModel) : defaultParakeetModel();
++    if (model) {
++      return { name: model.name, backend: 'parakeet', hf_id: model.hf_id, size_mb: model.size_mb };
++    }
++    return { name: 'parakeet', backend: 'parakeet', size_mb: 0 };
++  }
++
++  loadedModel(): string | null {
++    return this.currentModel;
++  }
++
++  async pullModel(modelName: string): Promise<void> {
++    const model = parakeetModelByName(modelName);
++    if (!model) {
++      throw new Error(`Unknown Parakeet model: ${modelName}`);
++    }
++    await this.sidecar.ensureReady();
++    await this.sidecar.pullModel(model.hf_id);
++  }
++
++  async unload(): Promise<void> {
++    await this.sidecar.stop();
++    this.currentModel = null;
++  }
++
++  async transcribe(audio: Buffer, options: TranscribeOptions): Promise<TranscriptResult> {
++    const modelName = options.model ?? defaultParakeetModel().name;
++    const parakeetModel = parakeetModelByName(modelName);
++    if (!parakeetModel) {
++      throw new Error(`Unknown Parakeet model: ${modelName}`);
++    }
++
++    if (options.diarize && !parakeetModel.supportsDiarization) {
++      throw new Error(
++        `${modelName} does not support diarisation. Use parakeet-tdt-0.6b or parakeet-rnnt-0.6b.`,
++      );
++    }
++
++    await this.sidecar.ensureReady();
++    this.currentModel = modelName;
++
++    const needsTimestamps = options.wordTimestamps || options.diarize;
++
++    options.onProgress?.({ status: 'loading', model: modelName });
++
++    const result = await this.sidecar.transcribe(audio, {
++      model: parakeetModel.hf_id,
++      timestamps: needsTimestamps && parakeetModel.supportsTimestamps,
++    });
++
++    options.onProgress?.({ status: 'transcribing' });
++
++    const base: TranscriptResult = {
++      transcript: result.transcript,
++      duration_ms: result.duration_ms,
++      model_used: modelName,
++      language: result.language,
++      backend: 'parakeet',
++      ...(result.words ? { words: result.words } : {}),
++    };
++
++    if (options.diarize && result.words && result.words.length > 0) {
++      const diarizeResult = await this.pyannote.diarize(audio, options.numSpeakers);
++      const includeWords = options.wordTimestamps ?? false;
++      const alignedSegments = alignWordsToDiarisation(result.words, diarizeResult.segments, includeWords);
++      return {
++        ...base,
++        segments: alignedSegments,
++        speakers_detected: diarizeResult.speakers_detected,
++      };
++    }
++
++    return base;
++  }
++}
++
++export { PARAKEET_MODELS };
+diff -ruN a/src/backends/types.ts b/src/backends/types.ts
+--- a/src/backends/types.ts	2026-12-25 20:51:27.706674036 +0000
++++ b/src/backends/types.ts	2026-12-25 20:54:48.414066567 +0000
+@@ -22,6 +22,8 @@
+   diarize?: boolean;
+   /** Optional speaker count hint passed to pyannote. Improves accuracy when known. */
+   numSpeakers?: number;
++  /** Explicit backend override ('whisper' | 'parakeet'). Resolved before reaching the backend. */
++  backend?: 'whisper' | 'parakeet';
+   /** Called with progress events during download, load, and transcription. */
+   onProgress?: (event: ProgressEvent) => void;
+ }
+@@ -39,6 +41,8 @@
+   duration_ms: number;
+   model_used: string;
+   language: string;
++  /** Which transcription engine produced this result. */
++  backend: 'whisper' | 'parakeet';
+   /** Per-word timestamps — present only when wordTimestamps was requested. */
+   words?: WordTimestamp[];
+   /** Warning about timestamp accuracy (tail-end drift on multi-chunk audio). */
+@@ -53,7 +57,9 @@
+ 
+ export interface ModelInfo {
+   name: string;
+-  xenova_id: string;
++  backend: 'whisper' | 'parakeet';
++  xenova_id?: string;
++  hf_id?: string;
+   size_mb: number;
+ }
+ 
+diff -ruN a/src/backends/whisper-process.ts b/src/backends/whisper-process.ts
+--- a/src/backends/whisper-process.ts	2026-12-25 20:51:27.707053845 +0000
++++ b/src/backends/whisper-process.ts	2026-12-25 20:54:48.429203850 +0000
+@@ -56,7 +56,7 @@
+ 
+   modelInfo(): ModelInfo {
+     const known = this.currentModel ? modelByName(this.currentModel) : undefined;
+-    return { name: known?.name ?? 'whisper', xenova_id: known?.xenova_id ?? '', size_mb: known?.size_mb ?? 0 };
++    return { name: known?.name ?? 'whisper', backend: 'whisper', xenova_id: known?.xenova_id ?? '', size_mb: known?.size_mb ?? 0 };
+   }
+ 
+   loadedModel(): string | null {
+diff -ruN a/src/backends/whisper.ts b/src/backends/whisper.ts
+--- a/src/backends/whisper.ts	2026-12-25 20:51:27.705876309 +0000
++++ b/src/backends/whisper.ts	2026-12-25 20:55:06.846709365 +0000
+@@ -155,7 +155,7 @@
+     const durationSec = pcm.length / 16000;
+ 
+     if (!options.wordTimestamps) {
+-      return { transcript: collapseTranscriptLoops(transcript), duration_ms, model_used: modelName, language };
++      return { transcript: collapseTranscriptLoops(transcript), duration_ms, model_used: modelName, language, backend: 'whisper' };
+     }
+ 
+     const raw = (result.chunks ?? []) as Array<{ text: string; timestamp: [number, number] }>;
+@@ -176,6 +176,7 @@
+       duration_ms,
+       model_used: modelName,
+       language,
++      backend: 'whisper' as const,
+       words,
+       // Tail-end drift: last few words of any multi-chunk audio (>30s) may be up to 5s early.
+       // Root cause: Whisper pads the final chunk with silence; stride compensation doesn't fully account for it.
+@@ -305,6 +306,7 @@
+       duration_ms: Math.round(durationSec * 1000),
+       model_used: modelName,
+       language,
++      backend: 'whisper' as const,
+       words,
+       segmented: true,
+       // Tail-end drift (within each segment's final chunk) is contained to the last few words
+diff -ruN a/src/cli.ts b/src/cli.ts
+--- a/src/cli.ts	2026-12-25 20:51:27.708279921 +0000
++++ b/src/cli.ts	2026-12-25 20:54:48.393898823 +0000
+@@ -134,17 +134,77 @@
+ 
+ program
+   .command('pull <model>')
+-  .description('Pre-download a model to avoid first-request latency')
++  .description('Pre-download a model (Whisper or Parakeet) to avoid first-request latency')
+   .action(async (modelName: string) => {
+-    const { modelByName } = await import('./models.js');
++    const { modelByName, parakeetModelByName } = await import('./models.js');
+     const { loadConfig } = await import('./config.js');
+ 
+     const config = await loadConfig();
+ 
++    const parakeetModel = parakeetModelByName(modelName);
++    if (parakeetModel) {
++      console.log(`Downloading ${modelName} (${parakeetModel.size_mb} MB) via Parakeet sidecar…`);
++      console.log('NeMo model download may take several minutes. The sidecar will start automatically.');
++
++      // Trigger pull via the server API if it is running, otherwise start the sidecar directly.
++      const serverUrl = `http://127.0.0.1:${config.port}/models/${encodeURIComponent(modelName)}/pull`;
++      let useServerApi = false;
++      try {
++        const health = await fetch(`http://127.0.0.1:${config.port}/health`, { signal: AbortSignal.timeout(2000) });
++        if (health.ok) useServerApi = true;
++      } catch { /* server not running — fall through */ }
++
++      if (useServerApi) {
++        const res = await fetch(serverUrl, { method: 'POST' });
++        const body = await res.json() as Record<string, unknown>;
++        if (body.status === 'already_downloaded') {
++          console.log(`${modelName} is already downloaded.`);
++          return;
++        }
++        if (body.status !== 'downloading' && body.status !== 'already_downloading') {
++          console.error('Unexpected response:', body);
++          process.exit(1);
++        }
++        console.log('Download started in background. Polling for completion…');
++        // Poll GET /models every 5 seconds until no longer downloading.
++        for (;;) {
++          await new Promise(r => setTimeout(r, 5000));
++          try {
++            const modelsRes = await fetch(`http://127.0.0.1:${config.port}/models`);
++            const modelsBody = await modelsRes.json() as { models: Array<{ name: string; downloading: boolean; downloaded: boolean; download_error?: string | null }> };
++            const m = modelsBody.models.find(x => x.name === modelName);
++            if (!m) break;
++            if (m.downloading) { process.stdout.write('.'); continue; }
++            if (m.download_error) {
++              console.error(`\nDownload failed: ${m.download_error}`);
++              process.exit(1);
++            }
++            if (m.downloaded) { console.log(`\nDone. ${modelName} is ready.`); return; }
++            break;
++          } catch { break; }
++        }
++        console.error('\nLost track of the download — check the server logs.');
++        process.exit(1);
++      } else {
++        // No server running — start the sidecar directly.
++        const { ParakeetSidecar } = await import('./sidecar/parakeet.js');
++        const sidecar = new ParakeetSidecar(config.parakeet_port ?? 9002);
++        try {
++          await sidecar.ensureReady();
++          await sidecar.pullModel(parakeetModel.hf_id);
++        } finally {
++          await sidecar.stop();
++        }
++        console.log(`Done. ${modelName} is ready.`);
++      }
++      return;
++    }
++
+     const known = modelByName(modelName);
+     if (!known) {
+       console.error(`Unknown model: ${modelName}`);
+-      console.error('Available models: whisper-tiny, whisper-base, whisper-small, whisper-medium, whisper-large');
++      console.error('Whisper models: whisper-tiny, whisper-base, whisper-small, whisper-medium, whisper-large');
++      console.error('Parakeet models: parakeet-tdt-0.6b, parakeet-rnnt-0.6b, parakeet-ctc-0.6b');
+       process.exit(1);
+     }
+ 
+@@ -161,18 +221,24 @@
+   .command('models')
+   .description('List available models and their download status')
+   .action(async () => {
+-    const { KNOWN_MODELS, isModelDownloaded } = await import('./models.js');
++    const { KNOWN_MODELS, PARAKEET_MODELS, isModelDownloaded, isParakeetModelDownloaded } = await import('./models.js');
+     const { loadConfig } = await import('./config.js');
+     const config = await loadConfig();
+ 
+-    console.log(`\nDefault model: ${config.default_model}\n`);
+-    console.log('Model                       Size       Status');
+-    console.log('────────────────────────────────────────────────────');
++    console.log(`\nDefault backend: ${config.default_backend}   Default Whisper model: ${config.default_model}\n`);
++    console.log('Model                    Backend    Size       Status');
++    console.log('──────────────────────────────────────────────────────────');
+     for (const m of KNOWN_MODELS) {
+       const downloaded = isModelDownloaded(m, config.cache_dir);
+       const status = downloaded ? '✓ downloaded' : '  not downloaded';
+       const sizePad = `${m.size_mb} MB`.padStart(9);
+-      console.log(`${m.name.padEnd(25)}${sizePad}   ${status}`);
++      console.log(`${m.name.padEnd(25)}whisper ${sizePad}   ${status}`);
++    }
++    for (const m of PARAKEET_MODELS) {
++      const downloaded = isParakeetModelDownloaded(m, config.cache_dir);
++      const status = downloaded ? '✓ downloaded' : '  not downloaded';
++      const sizePad = `${m.size_mb} MB`.padStart(9);
++      console.log(`${m.name.padEnd(25)}parakeet${sizePad}   ${status}`);
+     }
+     console.log('');
+   });
+diff -ruN a/src/config.ts b/src/config.ts
+--- a/src/config.ts	2026-12-25 20:51:27.658973432 +0000
++++ b/src/config.ts	2026-12-25 20:55:06.844817586 +0000
+@@ -20,6 +20,14 @@
+   hf_token?: string;
+   /** Port the pyannote sidecar listens on (default: 9001). */
+   sidecar_port?: number;
++  /** Default transcription backend: 'whisper' (default) or 'parakeet'. */
++  default_backend: 'whisper' | 'parakeet';
++  /** Default Parakeet model when backend=parakeet and no model is specified. */
++  default_parakeet_model: string;
++  /** Pre-warm the Parakeet sidecar at startup (eliminates first-request cold-start). Default: false. */
++  parakeet_prewarm: boolean;
++  /** Port the Parakeet sidecar listens on (default: 9002). */
++  parakeet_port?: number;
+   /** Extra host names the service may be reached by, or called from by a web page. */
+   allowed_hosts: string[];
+ }
+@@ -55,6 +63,7 @@
+   return Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined));
+ }
+ 
++
+ const DEFAULT_CONFIG: ServiceConfig = {
+   port: 9876,
+   default_model: 'whisper-medium',
+@@ -64,6 +73,10 @@
+   language: languageCode(process.env['LANGUAGE'] ?? '') ?? 'auto',
+   model_ttl: 0,
+   allowed_hosts: [],
++  default_backend: process.env['TRANSCRIPTION_BACKEND'] === 'parakeet' ? 'parakeet' : 'whisper',
++  default_parakeet_model: process.env['PARAKEET_MODEL'] || 'parakeet-tdt-0.6b',
++  parakeet_prewarm: process.env['PARAKEET_PREWARM'] === 'true',
++  parakeet_port: process.env['PARAKEET_PORT'] ? parseInt(process.env['PARAKEET_PORT'], 10) : undefined,
+ };
+ 
+ export const CONFIG_PATH = join(homedir(), '.transcribe', 'config.json');
+diff -ruN a/src/models.ts b/src/models.ts
+--- a/src/models.ts	2026-12-25 20:51:27.706489026 +0000
++++ b/src/models.ts	2026-12-25 20:55:06.846866165 +0000
+@@ -7,6 +7,16 @@
+   size_mb: number;
+ }
+ 
++export interface ParakeetModel {
++  name: string;
++  hf_id: string;
++  size_mb: number;
++  variant: 'tdt' | 'rnnt' | 'ctc';
++  supportsTimestamps: boolean;
++  supportsDiarization: boolean;
++  isDefault?: boolean;
++}
++
+ export const KNOWN_MODELS: KnownModel[] = [
+   { name: 'whisper-tiny',   xenova_id: 'Xenova/whisper-tiny',    size_mb: 75   },
+   { name: 'whisper-base',   xenova_id: 'Xenova/whisper-base',    size_mb: 145  },
+@@ -15,11 +25,54 @@
+   { name: 'whisper-large',  xenova_id: 'Xenova/whisper-large-v3', size_mb: 3000 },
+ ];
+ 
++export const PARAKEET_MODELS: ParakeetModel[] = [
++  {
++    name: 'parakeet-tdt-0.6b',
++    hf_id: 'nvidia/parakeet-tdt-0.6b-v3',
++    size_mb: 2400,
++    variant: 'tdt',
++    supportsTimestamps: true,
++    supportsDiarization: true,
++    isDefault: true,
++  },
++  {
++    name: 'parakeet-rnnt-0.6b',
++    hf_id: 'nvidia/parakeet-rnnt-0.6b',
++    size_mb: 2400,
++    variant: 'rnnt',
++    supportsTimestamps: true,
++    supportsDiarization: true,
++  },
++  {
++    name: 'parakeet-ctc-0.6b',
++    hf_id: 'nvidia/parakeet-ctc-0.6b',
++    size_mb: 2400,
++    variant: 'ctc',
++    supportsTimestamps: false,
++    supportsDiarization: false,
++  },
++];
++
+ /** Also accepts the full name of the model behind it, such as whisper-large-v3. */
+ export function modelByName(name: string): KnownModel | undefined {
+   return KNOWN_MODELS.find(m => m.name === name || m.xenova_id === `Xenova/${name}`);
+ }
+ 
++export function parakeetModelByName(name: string): ParakeetModel | undefined {
++  return PARAKEET_MODELS.find(m => m.name === name);
++}
++
++export function defaultParakeetModel(): ParakeetModel {
++  return PARAKEET_MODELS.find(m => m.isDefault) ?? PARAKEET_MODELS[0];
++}
++
++/** Resolve which backend a model name belongs to. Returns null if the name is not recognised. */
++export function resolveModelBackend(name: string): 'whisper' | 'parakeet' | null {
++  if (modelByName(name)) return 'whisper';
++  if (parakeetModelByName(name)) return 'parakeet';
++  return null;
++}
++
+ export function isModelDownloaded(model: KnownModel, cacheDir: string): boolean {
+   // @xenova/transformers stores models at <cacheDir>/<org>/<name>/
+   // e.g. <cacheDir>/Xenova/whisper-base/
+@@ -33,4 +86,18 @@
+   } catch {
+     return false;
+   }
++}
++
++export function isParakeetModelDownloaded(model: ParakeetModel, cacheDir: string): boolean {
++  // NeMo via HuggingFace Hub stores models under HF_HUB_CACHE/<org>/<name>/
++  // We check for the directory and at least one .nemo file inside it.
++  const [org, name] = model.hf_id.split('/');
++  const modelDir = join(cacheDir, 'models--' + org + '--' + name);
++  try {
++    if (!existsSync(modelDir)) return false;
++    const files = readdirSync(modelDir, { recursive: true }) as string[];
++    return files.some(f => f.endsWith('.nemo'));
++  } catch {
++    return false;
++  }
+ }
+diff -ruN a/src/server.ts b/src/server.ts
+--- a/src/server.ts	2026-12-25 20:51:59.945652424 +0000
++++ b/src/server.ts	2026-12-25 20:55:06.846439630 +0000
+@@ -3,12 +3,14 @@
+ import { Mutex } from 'async-mutex';
+ import { loadConfig, wholeNumber } from './config.js';
+ import { languageCode } from './languages.js';
+-import { KNOWN_MODELS, modelByName, isModelDownloaded } from './models.js';
++import { KNOWN_MODELS, PARAKEET_MODELS, modelByName, parakeetModelByName, isModelDownloaded, isParakeetModelDownloaded, resolveModelBackend } from './models.js';
+ import { refusalReason } from './access.js';
+ import { WhisperProcess } from './backends/whisper-process.js';
+-import type { ProgressEvent } from './backends/types.js';
++import { ParakeetBackend } from './backends/parakeet.js';
++import type { ProgressEvent, TranscriptionBackend } from './backends/types.js';
+ import { ERR_BAD_AUDIO, ERR_BUG551, ERR_TINY_MODEL } from './backends/whisper.js';
+ import { PyannoteSidecar } from './sidecar/manager.js';
++import { ParakeetSidecar } from './sidecar/parakeet.js';
+ import { alignWordsToDiarisation } from './diarize.js';
+ import { UI_HTML } from './ui.js';
+ import { readFileSync } from 'fs';
+@@ -29,6 +31,10 @@
+ // Pyannote sidecar singleton — instantiated lazily on first diarize request.
+ let sidecar: PyannoteSidecar | null = null;
+ 
++// Parakeet sidecar and backend — instantiated lazily on first Parakeet request.
++let parakeetSidecar: ParakeetSidecar | null = null;
++let parakeetBackend: ParakeetBackend | null = null;
++
+ function getSidecar(port: number, hfToken?: string): PyannoteSidecar {
+   if (!sidecar) {
+     sidecar = new PyannoteSidecar(port, hfToken);
+@@ -36,19 +42,97 @@
+   return sidecar;
+ }
+ 
+-// Jobs and downloads run side by side, except when both need the same model's files.
+-let activeJob: { model: string; done: Promise<void> } | null = null;
++function getParakeetSidecar(port: number): ParakeetSidecar {
++  if (!parakeetSidecar) {
++    parakeetSidecar = new ParakeetSidecar(port);
++  }
++  return parakeetSidecar;
++}
++
++function getParakeetBackend(parakeetPort: number, pyannotePort: number, hfToken?: string): ParakeetBackend {
++  if (!parakeetBackend) {
++    parakeetBackend = new ParakeetBackend(
++      getParakeetSidecar(parakeetPort),
++      getSidecar(pyannotePort, hfToken),
++    );
++  }
++  return parakeetBackend;
++}
++
++/**
++ * Resolve the active backend and effective model name for a request.
++ * Priority: explicit ?backend + ?model conflict check → ?model auto-resolve → ?backend default → config default.
++ * Returns the backend instance and the resolved model name.
++ */
++function resolveBackend(
++  queryBackend: string | undefined,
++  queryModel: string | undefined,
++  configDefaultBackend: 'whisper' | 'parakeet',
++  configDefaultModel: string,
++  configDefaultParakeetModel: string,
++  parakeetPort: number,
++  pyannotePort: number,
++  hfToken?: string,
++): { backend: TranscriptionBackend; modelName: string; backendName: 'whisper' | 'parakeet' } | { error: string; code: number } {
++  // If model name is provided, auto-resolve its backend.
++  if (queryModel) {
++    const modelBackend = resolveModelBackend(queryModel);
++    if (!modelBackend) {
++      return { error: `Unknown model: ${queryModel}. Use GET /models to list available models.`, code: 400 };
++    }
++    // Conflict check: explicit ?backend= that disagrees with the model's native backend.
++    if (queryBackend && queryBackend !== modelBackend) {
++      return {
++        error: `Conflicting backend and model parameters. ${queryModel} is a ${modelBackend} model; ?backend=${queryBackend} is incompatible.`,
++        code: 400,
++      };
++    }
++    if (modelBackend === 'parakeet') {
++      return {
++        backend: getParakeetBackend(parakeetPort, pyannotePort, hfToken),
++        modelName: queryModel,
++        backendName: 'parakeet',
++      };
++    }
++    return { backend: whisperBackend, modelName: modelByName(queryModel)!.name, backendName: 'whisper' };
++  }
++
++  // No model specified — use ?backend= or config default.
++  if (queryBackend && queryBackend !== 'parakeet' && queryBackend !== 'whisper') {
++    return { error: `Unknown backend: ${queryBackend}. Valid values: whisper, parakeet.`, code: 400 };
++  }
++  const effectiveBackend = (queryBackend === 'parakeet' || queryBackend === 'whisper')
++    ? queryBackend
++    : configDefaultBackend;
++
++  if (effectiveBackend === 'parakeet') {
++    return {
++      backend: getParakeetBackend(parakeetPort, pyannotePort, hfToken),
++      modelName: configDefaultParakeetModel,
++      backendName: 'parakeet',
++    };
++  }
++  return { backend: whisperBackend, modelName: configDefaultModel, backendName: 'whisper' };
++}
++
++// Jobs and downloads run side by side, except when both need the same thing: a Whisper model's
++// files, or the single Parakeet sidecar.
++type BackendName = 'whisper' | 'parakeet';
++const resourceFor = (backend: BackendName, model: string) => (backend === 'parakeet' ? 'parakeet' : model);
++
++let activeJob: { resource: string; done: Promise<void> } | null = null;
+ 
+ // In-progress and failed downloads, surfaced by GET /models.
+-const pulls = new Map<string, Promise<void>>();
++const pulls = new Map<string, { resource: string; done: Promise<void> }>();
+ const pullErrors = new Map<string, string>();
+ const pullLock = new Mutex(); // one download at a time
+ 
+-function startPull(name: string, download: () => Promise<void>): void {
++function startPull(name: string, backend: BackendName, download: () => Promise<void>): void {
++  const resource = resourceFor(backend, name);
+   pullErrors.delete(name);
+   const done = pullLock
+     .runExclusive(async () => {
+-      while (activeJob?.model === name) await activeJob.done;
++      while (activeJob?.resource === resource) await activeJob.done;
+       await download();
+       console.log(`[server] Pull complete: ${name}`);
+     })
+@@ -57,7 +141,7 @@
+       pullErrors.set(name, err instanceof Error ? err.message : String(err));
+     })
+     .finally(() => { pulls.delete(name); });
+-  pulls.set(name, done);
++  pulls.set(name, { resource, done });
+ }
+ 
+ const KEEP_ALIVE_MS = 15_000;
+@@ -96,6 +180,10 @@
+     const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
+     const scStatus = sc.getStatus();
+ 
++    const parakeetConfigured = config.default_backend === 'parakeet';
++    const pkSidecar = parakeetConfigured ? getParakeetSidecar(config.parakeet_port ?? 9002) : null;
++    const pkStatus = pkSidecar ? pkSidecar.getStatus() : 'not_configured';
++
+     return {
+       status: 'ok',
+       version,
+@@ -106,6 +194,11 @@
+         status: scStatus,
+         sidecar_pid: sc.getSidecarPid(),
+       },
++      parakeet: {
++        configured: parakeetConfigured,
++        ready: pkStatus === 'ready',
++        model: parakeetBackend?.loadedModel() ?? null,
++      },
+     };
+   });
+ 
+@@ -115,20 +208,58 @@
+ 
+   server.get('/models', async () => {
+     const config = await loadConfig();
+-    const loadedModel = whisperBackend.loadedModel();
+-    const models = KNOWN_MODELS.map(m => ({
++    const loadedWhisperModel = whisperBackend.loadedModel();
++    const loadedParakeetModel = parakeetBackend?.loadedModel() ?? null;
++
++    const whisperModels = KNOWN_MODELS.map(m => ({
+       name: m.name,
++      backend: 'whisper' as const,
+       size_mb: m.size_mb,
+       downloaded: isModelDownloaded(m, config.cache_dir),
+       downloading: pulls.has(m.name),
+       download_error: pullErrors.get(m.name) ?? null,
+-      loaded: m.name === loadedModel,
++      loaded: m.name === loadedWhisperModel,
++      supports_timestamps: m.name !== 'whisper-tiny',
++      supports_diarization: m.name !== 'whisper-tiny',
++    }));
++
++    const parakeetModels = PARAKEET_MODELS.map(m => ({
++      name: m.name,
++      backend: 'parakeet' as const,
++      size_mb: m.size_mb,
++      downloaded: isParakeetModelDownloaded(m, config.cache_dir),
++      downloading: pulls.has(m.name),
++      download_error: pullErrors.get(m.name) ?? null,
++      loaded: m.name === loadedParakeetModel,
++      supports_timestamps: m.supportsTimestamps,
++      supports_diarization: m.supportsDiarization,
++      is_default_parakeet: m.isDefault ?? false,
+     }));
+-    return { default: config.default_model, models };
++
++    return {
++      default: config.default_model,
++      default_backend: config.default_backend,
++      models: [...whisperModels, ...parakeetModels],
++    };
+   });
+ 
+   server.post('/models/unload', async (request, reply) => {
+-    // Wait for the current job rather than pulling the model out from under it.
++    const query = request.query as Record<string, string>;
++    const targetBackend = query['backend'] === 'parakeet' ? 'parakeet' : 'whisper';
++
++    if (targetBackend === 'parakeet') {
++      // Wait for the current job rather than pulling the model out from under it.
++      const loadedModel = await mutex.runExclusive(async () => {
++        const loaded = parakeetBackend?.loadedModel() ?? null;
++        if (loaded) await parakeetBackend!.unload();
++        return loaded;
++      });
++      if (!loadedModel) {
++        return reply.status(200).send({ status: 'not_loaded', message: 'No Parakeet model is currently loaded.' });
++      }
++      return { status: 'unloaded', model: loadedModel, backend: 'parakeet' };
++    }
++
+     const loadedModel = await mutex.runExclusive(async () => {
+       const loaded = whisperBackend.loadedModel();
+       if (loaded) await whisperBackend.unload();
+@@ -137,26 +268,35 @@
+     if (!loadedModel) {
+       return reply.status(200).send({ status: 'not_loaded', message: 'No model is currently loaded.' });
+     }
+-    return { status: 'unloaded', model: loadedModel };
++    return { status: 'unloaded', model: loadedModel, backend: 'whisper' };
+   });
+ 
+   server.post('/models/:name/pull', async (request, reply) => {
+     const { name: requested } = request.params as { name: string };
+     const config = await loadConfig();
+ 
+-    const known = modelByName(requested);
+-    if (!known) {
++    const parakeetModel = parakeetModelByName(requested);
++    const whisperModel = modelByName(requested);
++    if (!parakeetModel && !whisperModel) {
+       return reply.status(404).send({ error: `Unknown model: ${requested}` });
+     }
+-    const { name } = known;
++    const name = (parakeetModel ?? whisperModel)!.name;
+     if (pulls.has(name)) {
+       return reply.status(202).send({ status: 'already_downloading', model: name });
+     }
+-    if (isModelDownloaded(known, config.cache_dir)) {
++    const downloaded = parakeetModel
++      ? isParakeetModelDownloaded(parakeetModel, config.cache_dir)
++      : isModelDownloaded(whisperModel!, config.cache_dir);
++    if (downloaded) {
+       return reply.status(200).send({ status: 'already_downloaded', model: name });
+     }
+ 
+-    startPull(name, () => whisperBackend.pullModel(known.name, config.cache_dir));
++    if (parakeetModel) {
++      const parakeet = getParakeetBackend(config.parakeet_port ?? 9002, config.sidecar_port ?? 9001, config.hf_token);
++      startPull(name, 'parakeet', () => parakeet.pullModel(name));
++    } else {
++      startPull(name, 'whisper', () => whisperBackend.pullModel(name, config.cache_dir));
++    }
+     return reply.status(202).send({ status: 'downloading', model: name });
+   });
+ 
+@@ -189,24 +329,52 @@
+     const modelTtl = query['model_ttl'] ? wholeNumber(query['model_ttl'], -1) : config.model_ttl;
+     if (modelTtl === undefined) return invalid('model_ttl', 'a number of seconds, or -1 to never unload');
+ 
+-    const requestedModel = query['model'] || config.default_model;
+-    const modelName = modelByName(requestedModel)?.name;
+-    if (!modelName) {
+-      return reply.status(400).send({ error: `Unknown model: ${requestedModel}. Use GET /models to list available models.` });
+-    }
+-    if ((wantsWordTimestamps || wantsDiarize) && modelName === 'whisper-tiny') {
+-      return reply.status(400).send({
+-        error: 'whisper-tiny does not support word-level timestamps. Use whisper-base or larger.',
+-        code: 'model_too_small',
+-      });
++    // Resolve backend and model — handles conflict validation.
++    const backendResolution = resolveBackend(
++      query['backend'],
++      query['model'],
++      config.default_backend,
++      config.default_model,
++      config.default_parakeet_model,
++      config.parakeet_port ?? 9002,
++      config.sidecar_port ?? 9001,
++      config.hf_token,
++    );
++    if ('error' in backendResolution) {
++      return reply.status(backendResolution.code).send({ error: backendResolution.error });
++    }
++    const { backend, modelName, backendName } = backendResolution;
++
++    // Whisper-specific pre-queue validation.
++    if (backendName === 'whisper') {
++      if ((wantsWordTimestamps || wantsDiarize) && modelName === 'whisper-tiny') {
++        return reply.status(400).send({
++          error: 'whisper-tiny does not support word-level timestamps. Use whisper-base or larger.',
++          code: 'model_too_small',
++        });
++      }
++      if (wantsDiarize) {
++        const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
++        const scStatus = sc.getStatus();
++        if (scStatus === 'python_missing' || scStatus === 'token_missing') {
++          return reply.status(503).send({
++            error: 'Diarisation is not set up. Run: transcribe diarize-setup',
++            diarization_status: scStatus,
++          });
++        }
++      }
+     }
+-    if (wantsDiarize) {
+-      const scStatus = getSidecar(config.sidecar_port ?? 9001, config.hf_token).getStatus();
+-      // Only refuse early for problems that starting the sidecar cannot fix.
+-      if (scStatus === 'python_missing' || scStatus === 'token_missing') {
+-        return reply.status(503).send({
+-          error: 'Diarisation is not set up. Run: transcribe diarize-setup',
+-          diarization_status: scStatus,
++
++    // Parakeet-specific pre-queue validation.
++    if (backendName === 'parakeet') {
++      const pkModel = parakeetModelByName(modelName);
++      if (!pkModel) {
++        return reply.status(400).send({ error: `Unknown Parakeet model: ${modelName}` });
++      }
++      if (wantsDiarize && !pkModel.supportsDiarization) {
++        return reply.status(400).send({
++          error: `${modelName} does not support diarisation. Use parakeet-tdt-0.6b or parakeet-rnnt-0.6b.`,
++          code: 'diarization_unsupported',
+         });
+       }
+     }
+@@ -263,40 +431,64 @@
+     const release = await mutex.acquire();
+     waitingCount--;
+ 
++    const resource = resourceFor(backendName, modelName);
+     let jobDone!: () => void;
+     try {
+-      await pulls.get(modelName);
+-      activeJob = { model: modelName, done: new Promise(resolve => { jobDone = resolve; }) };
++      for (const pull of [...pulls.values()]) {
++        if (pull.resource === resource) await pull.done;
++      }
++      activeJob = { resource, done: new Promise(resolve => { jobDone = resolve; }) };
+ 
+-      const sc = wantsDiarize ? getSidecar(config.sidecar_port ?? 9001, config.hf_token) : null;
+-      if (sc) {
+-        try {
+-          await sc.ensureReady();
+-        } catch (err) {
+-          return respond(503, {
+-            error: 'Diarisation could not start. If you have not set it up yet, run: transcribe diarize-setup',
+-            detail: err instanceof Error ? err.message : String(err),
+-            diarization_status: sc.getStatus(),
++      // Whisper path: diarisation is handled at the server layer (Pyannote called separately).
++      if (backendName === 'whisper') {
++        if (wantsDiarize) {
++          const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
++          try {
++            await sc.ensureReady();
++          } catch (err) {
++            return respond(503, {
++              error: 'Diarisation could not start. If you have not set it up yet, run: transcribe diarize-setup',
++              detail: err instanceof Error ? err.message : String(err),
++              diarization_status: sc.getStatus(),
++            });
++          }
++        }
++
++        const needsWordTimestamps = wantsWordTimestamps || wantsDiarize;
++        const result = await whisperBackend.transcribe(audioBuffer, {
++          model: modelName,
++          language,
++          cacheDir: config.cache_dir,
++          modelTtl,
++          wordTimestamps: needsWordTimestamps,
++          onProgress: emit,
++        });
++
++        if (wantsDiarize && result.words && result.words.length > 0) {
++          const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
++          const diarizeResult = await sc.diarize(audioBuffer, numSpeakers);
++          const includeWords = wantsWordTimestamps;
++          const alignedSegments = alignWordsToDiarisation(result.words, diarizeResult.segments, includeWords);
++          return respond(200, {
++            ...result,
++            segments: alignedSegments,
++            speakers_detected: diarizeResult.speakers_detected,
+           });
+         }
++        return respond(200, result);
+       }
+ 
+-      const result = await whisperBackend.transcribe(audioBuffer, {
++      // Parakeet path: diarisation is handled inside ParakeetBackend.transcribe().
++      const result = await backend.transcribe(audioBuffer, {
+         model: modelName,
+         language,
+-        cacheDir: config.cache_dir,
+         modelTtl,
+-        wordTimestamps: wantsWordTimestamps || wantsDiarize,
++        wordTimestamps: wantsWordTimestamps,
++        diarize: wantsDiarize,
++        numSpeakers,
+         onProgress: emit,
+       });
+-      if (!sc || !result.words?.length) return respond(200, result);
+-
+-      const diarizeResult = await sc.diarize(audioBuffer, numSpeakers);
+-      return respond(200, {
+-        ...result,
+-        segments: alignWordsToDiarisation(result.words, diarizeResult.segments, wantsWordTimestamps),
+-        speakers_detected: diarizeResult.speakers_detected,
+-      });
++      return respond(200, result);
+ 
+     } catch (err) {
+       const message = err instanceof Error ? err.message : String(err);
+@@ -343,7 +535,7 @@
+     if (stopping) return;
+     stopping = true;
+     console.log('[server] Shutting down');
+-    await Promise.all([whisperBackend.unload(), sidecar?.stop()]);
++    await Promise.all([whisperBackend.unload(), sidecar?.stop(), parakeetSidecar?.stop()]);
+     process.exit(0);
+   };
+   process.on('SIGTERM', shutdown);
+@@ -353,4 +545,12 @@
+   const host = process.env['HOST'] || (process.env['DOCKER_ENV'] === '1' ? '0.0.0.0' : '127.0.0.1');
+   await server.listen({ port: listenPort, host });
+   console.log(`[server] Transcription service listening on http://${host}:${listenPort}`);
++
++  // Pre-warm Parakeet sidecar if configured — eliminates first-request cold-start latency.
++  if (config.parakeet_prewarm) {
++    const pkSidecar = getParakeetSidecar(config.parakeet_port ?? 9002);
++    pkSidecar.ensureReady().catch((err: unknown) => {
++      console.warn('[server] Parakeet pre-warm failed:', err instanceof Error ? err.message : err);
++    });
++  }
+ }
+diff -ruN a/src/sidecar/parakeet_server.py b/src/sidecar/parakeet_server.py
+--- a/src/sidecar/parakeet_server.py	1970-01-01 01:00:00.000000000 +0100
++++ b/src/sidecar/parakeet_server.py	2026-12-25 20:54:56.364594508 +0000
+@@ -0,0 +1,202 @@
++#!/usr/bin/env python3
++"""
++Parakeet ASR sidecar.
++
++Endpoints:
++  GET  /health     — liveness probe
++  POST /transcribe — raw 16kHz mono WAV body, ?model=<hf_id>&timestamps=true|false
++  POST /pull       — ?model=<hf_id>, blocks until download complete
++"""
++
++import argparse
++import logging
++import os
++import sys
++import tempfile
++from contextlib import asynccontextmanager
++from typing import Optional
++
++import uvicorn
++from fastapi import FastAPI, HTTPException, Query, Request
++from fastapi.responses import JSONResponse
++
++# Suppress NeMo's verbose startup logging.
++logging.getLogger("nemo").setLevel(logging.WARNING)
++logging.getLogger("nemo_logger").setLevel(logging.WARNING)
++
++# Global state — model loaded lazily on first transcription request.
++loaded_model = None
++loaded_model_id: Optional[str] = None
++loaded_variant: Optional[str] = None  # 'tdt' | 'rnnt' | 'ctc'
++
++VARIANT_MAP = {
++    "nvidia/parakeet-tdt-0.6b-v3": "tdt",
++    "nvidia/parakeet-rnnt-0.6b": "rnnt",
++    "nvidia/parakeet-ctc-0.6b": "ctc",
++}
++
++
++def load_model(hf_id: str) -> None:
++    global loaded_model, loaded_model_id, loaded_variant
++    import nemo.collections.asr as nemo_asr  # type: ignore
++
++    if loaded_model_id == hf_id:
++        return
++
++    if loaded_model is not None:
++        print(f"[parakeet] Unloading {loaded_model_id}", flush=True)
++        loaded_model = None
++        loaded_model_id = None
++        loaded_variant = None
++
++    print(f"[parakeet] Loading {hf_id} …", flush=True)
++    model = nemo_asr.models.ASRModel.from_pretrained(hf_id)
++    model.eval()
++    loaded_model = model
++    loaded_model_id = hf_id
++    loaded_variant = VARIANT_MAP.get(hf_id, "tdt")
++    print(f"[parakeet] Model ready (variant={loaded_variant})", flush=True)
++
++
++def transcribe_audio(audio_bytes: bytes, hf_id: str, want_timestamps: bool) -> dict:
++    load_model(hf_id)
++
++    variant = loaded_variant or "tdt"
++    supports_timestamps = variant in ("tdt", "rnnt")
++    use_timestamps = want_timestamps and supports_timestamps
++
++    # Write audio to a temp file — NeMo's transcribe() API requires a file path.
++    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
++        f.write(audio_bytes)
++        tmp_path = f.name
++
++    try:
++        if use_timestamps:
++            results = loaded_model.transcribe([tmp_path], timestamps=True)
++        else:
++            results = loaded_model.transcribe([tmp_path])
++
++        result = results[0]
++
++        # Extract transcript text.
++        if hasattr(result, "text"):
++            transcript = result.text or ""
++        else:
++            transcript = str(result)
++
++        words = None
++        if use_timestamps and hasattr(result, "timestamp"):
++            if variant == "tdt":
++                # TDT: native word-level timestamps directly.
++                raw_words = result.timestamp.get("word", [])
++                words = [
++                    {"word": w["word"], "start": round(float(w["start"]), 3), "end": round(float(w["end"]), 3)}
++                    for w in raw_words
++                ]
++            elif variant == "rnnt":
++                # RNNT: token-level timestamps — group to words via NeMo utility.
++                from nemo.collections.asr.parts.utils.timestamp_utils import get_words_offsets  # type: ignore
++
++                char_stamps = result.timestamp.get("char", [])
++
++                # Log pre-grouping tokens for VG-02 verification (integration test visibility).
++                print(f"[parakeet][rnnt] raw char stamps ({len(char_stamps)}): {char_stamps[:20]}", flush=True)
++
++                word_offsets = get_words_offsets(char_stamps)
++
++                # Log post-grouping result.
++                print(f"[parakeet][rnnt] grouped words ({len(word_offsets)}): {word_offsets[:10]}", flush=True)
++
++                words = [
++                    {"word": w["word"], "start": round(float(w["start_offset"]), 3), "end": round(float(w["end_offset"]), 3)}
++                    for w in word_offsets
++                ]
++
++        # Estimate duration from audio length (16kHz mono 16-bit PCM WAV header is 44 bytes).
++        audio_samples = max(0, len(audio_bytes) - 44)
++        duration_ms = round((audio_samples / 2 / 16000) * 1000)
++
++        response: dict = {
++            "transcript": transcript.strip(),
++            "language": "en",
++            "duration_ms": duration_ms,
++        }
++        if words is not None:
++            response["words"] = words
++
++        return response
++
++    finally:
++        try:
++            os.unlink(tmp_path)
++        except OSError:
++            pass
++
++
++@asynccontextmanager
++async def lifespan(app: FastAPI):
++    yield
++
++
++app = FastAPI(lifespan=lifespan)
++
++
++@app.get("/health")
++async def health():
++    return {"status": "ok", "model": loaded_model_id}
++
++
++@app.post("/transcribe")
++async def transcribe(
++    request: Request,
++    model: str = Query(..., description="HuggingFace model ID"),
++    timestamps: str = Query(default="false"),
++):
++    audio_bytes = await request.body()
++    if not audio_bytes:
++        raise HTTPException(status_code=400, detail="Empty audio body")
++
++    want_timestamps = timestamps.lower() == "true"
++
++    try:
++        result = transcribe_audio(audio_bytes, model, want_timestamps)
++        return JSONResponse(result)
++    except Exception as exc:
++        print(f"[parakeet] Transcription error: {exc}", file=sys.stderr, flush=True)
++        raise HTTPException(status_code=500, detail=str(exc)) from exc
++
++
++@app.post("/pull")
++async def pull(
++    model: str = Query(..., description="HuggingFace model ID to pre-download"),
++):
++    """Synchronously download a model. Blocks until complete."""
++    try:
++        import nemo.collections.asr as nemo_asr  # type: ignore
++
++        print(f"[parakeet] Pulling {model} …", flush=True)
++        # from_pretrained downloads and caches; subsequent calls load from cache.
++        nemo_asr.models.ASRModel.from_pretrained(model)
++        print(f"[parakeet] Pull complete: {model}", flush=True)
++        return {"status": "complete", "model": model}
++    except Exception as exc:
++        print(f"[parakeet] Pull failed for {model}: {exc}", file=sys.stderr, flush=True)
++        return {"status": "error", "model": model, "detail": str(exc)}
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description="Parakeet ASR sidecar")
++    parser.add_argument("--port", type=int, default=9002)
++    args = parser.parse_args()
++
++    uvicorn.run(
++        app,
++        host="127.0.0.1",
++        port=args.port,
++        log_level="warning",
++        access_log=False,
++    )
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN a/src/sidecar/parakeet.ts b/src/sidecar/parakeet.ts
+--- a/src/sidecar/parakeet.ts	1970-01-01 01:00:00.000000000 +0100
++++ b/src/sidecar/parakeet.ts	2026-12-25 20:54:56.364563789 +0000
+@@ -0,0 +1,48 @@
++import { PythonSidecar } from './process.js';
++
++export type ParakeetStatus = 'not_configured' | 'starting' | 'ready' | 'error';
++
++export interface ParakeetTranscribeOpts {
++  model: string;
++  timestamps?: boolean;
++}
++
++export interface ParakeetWordTimestamp {
++  word: string;
++  start: number;
++  end: number;
++}
++
++export interface ParakeetResult {
++  transcript: string;
++  language: string;
++  duration_ms: number;
++  words?: ParakeetWordTimestamp[];
++}
++
++const TRANSCRIBE_TIMEOUT_MS = 600_000; // 10 minutes
++const PULL_TIMEOUT_MS = 3_600_000;     // 60 minutes
++
++export class ParakeetSidecar extends PythonSidecar {
++  constructor(port = 9002) {
++    super('parakeet', 'parakeet_server.py', port);
++  }
++
++  getStatus(): ParakeetStatus {
++    return this.state === 'stopped' ? 'not_configured' : this.state;
++  }
++
++  async transcribe(audio: Buffer, opts: ParakeetTranscribeOpts): Promise<ParakeetResult> {
++    const params = new URLSearchParams({ model: opts.model });
++    if (opts.timestamps) params.set('timestamps', 'true');
++    return JSON.parse(await this.post(`/transcribe?${params.toString()}`, audio, TRANSCRIBE_TIMEOUT_MS)) as ParakeetResult;
++  }
++
++  async pullModel(hfId: string): Promise<void> {
++    const response = await this.post(`/pull?model=${encodeURIComponent(hfId)}`, Buffer.alloc(0), PULL_TIMEOUT_MS);
++    const result = JSON.parse(response) as { status: string; detail?: string };
++    if (result.status !== 'complete') {
++      throw new Error(`Parakeet pull failed for ${hfId}: ${result.detail ?? 'unknown error'}`);
++    }
++  }
++}
+diff -ruN a/src/ui.ts b/src/ui.ts
+--- a/src/ui.ts	2026-12-25 20:50:43.818018514 +0000
++++ b/src/ui.ts	2026-12-25 20:54:48.399823475 +0000
+@@ -386,6 +386,39 @@
+ .segment-time { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
+ .segment-text { font-size: 15px; line-height: 1.65; }
+ #numSpeakersRow { margin-top: 12px; }
++.backend-card {
++  background: var(--surface);
++  border: 1px solid var(--border);
++  border-radius: var(--radius);
++  padding: 16px 20px;
++  margin-bottom: 14px;
++  box-shadow: 0 1px 3px rgba(0,0,0,.06);
++}
++.backend-options { display: flex; flex-direction: column; gap: 8px; }
++.backend-option {
++  display: flex;
++  align-items: flex-start;
++  gap: 10px;
++  cursor: pointer;
++  padding: 9px 11px;
++  border-radius: 7px;
++  border: 1px solid var(--border);
++  transition: border-color .15s, background .15s;
++}
++.backend-option:hover { border-color: var(--primary); background: rgba(79,70,229,.03); }
++.backend-option.selected { border-color: var(--primary); background: rgba(79,70,229,.05); }
++.backend-option input[type="radio"] { margin-top: 2px; flex-shrink: 0; accent-color: var(--primary); }
++.backend-option-body { display: flex; flex-direction: column; gap: 1px; }
++.backend-option-label { font-size: 14px; font-weight: 500; color: var(--text); }
++.backend-option-desc { font-size: 12px; color: var(--muted); }
++.backend-starting {
++  margin-top: 10px;
++  font-size: 12px;
++  color: var(--muted);
++  display: flex;
++  align-items: center;
++  gap: 7px;
++}
+ </style>
+ </head>
+ <body>
+@@ -492,6 +525,30 @@
+     <div class="timer" id="timer"></div>
+   </div>
+ 
++  <div class="backend-card" id="backendCard" style="display:none">
++    <div class="card-label">Backend</div>
++    <div class="backend-options">
++      <label class="backend-option selected" id="backendWhisperOpt">
++        <input type="radio" name="backend" value="whisper" id="backendWhisper" checked>
++        <div class="backend-option-body">
++          <span class="backend-option-label">Whisper</span>
++          <span class="backend-option-desc">text + speaker labels</span>
++        </div>
++      </label>
++      <label class="backend-option" id="backendParakeetOpt">
++        <input type="radio" name="backend" value="parakeet" id="backendParakeet">
++        <div class="backend-option-body">
++          <span class="backend-option-label">Parakeet</span>
++          <span class="backend-option-desc" id="parakeetDesc">text only \\u00B7 faster</span>
++        </div>
++      </label>
++    </div>
++    <div class="backend-starting" id="backendStarting" style="display:none">
++      <div class="spin" style="width:12px;height:12px;border-width:1.5px;border-color:var(--border);border-top-color:var(--primary)"></div>
++      <span>Starting Parakeet backend\\u2026</span>
++    </div>
++  </div>
++
+   <button class="btn btn-go" id="goBtn" disabled>&#9654;&#160; Transcribe</button>
+ 
+   <div class="card">
+@@ -577,6 +634,19 @@
+   var speakerColorMap  = {};
+   var currentSegments  = null;
+ 
++  var backendCard       = document.getElementById('backendCard');
++  var backendWhisper    = document.getElementById('backendWhisper');
++  var backendParakeet   = document.getElementById('backendParakeet');
++  var backendWhisperOpt = document.getElementById('backendWhisperOpt');
++  var backendParakeetOpt = document.getElementById('backendParakeetOpt');
++  var backendStarting   = document.getElementById('backendStarting');
++  var parakeetDesc      = document.getElementById('parakeetDesc');
++  var parakeetConfigured = false;
++  var parakeetReady     = false;
++  var parakeetColdStartInFlight = false;
++  var backendInitialized = false;
++  var modelsData        = null;
++
+   diarizeToggle.addEventListener('change', function() {
+     numSpeakersRow.style.display = diarizeToggle.checked ? 'block' : 'none';
+   });
+@@ -729,6 +799,95 @@
+         diarizeStateTxt.textContent = 'Diarisation: ' + dzStatus;
+       }
+     }
++    var pk = d.parakeet;
++    if (pk && pk.configured) {
++      parakeetConfigured = true;
++      parakeetReady = !!pk.ready;
++      backendCard.style.display = 'block';
++      if (!backendInitialized) {
++        backendInitialized = true;
++        if (d.config && d.config.default_backend === 'parakeet') {
++          backendParakeet.checked = true;
++          backendWhiskerOpt_updateSelected();
++        } else {
++          backendWhisper.checked = true;
++          backendWhiskerOpt_updateSelected();
++        }
++        updateBackendUI();
++      }
++      if (parakeetReady) { parakeetColdStartInFlight = false; }
++      backendStarting.style.display = (parakeetColdStartInFlight && !parakeetReady) ? 'flex' : 'none';
++    } else {
++      parakeetConfigured = false;
++      parakeetReady = false;
++      backendCard.style.display = 'none';
++    }
++  }
++
++  function backendWhiskerOpt_updateSelected() {
++    backendWhisperOpt.classList.toggle('selected', backendWhisper.checked);
++    backendParakeetOpt.classList.toggle('selected', backendParakeet.checked);
++  }
++
++  function selectedBackend() {
++    return (backendParakeet && backendParakeet.checked) ? 'parakeet' : 'whisper';
++  }
++
++  function updateDiarizeLock() {
++    if (!parakeetConfigured || selectedBackend() !== 'parakeet' || !modelsData) {
++      diarizeToggle.disabled = false;
++      return;
++    }
++    var selModel = modelsData.models.find(function(m) { return m.name === modelSel.value; });
++    var isCtc = selModel && !selModel.supports_diarization;
++    if (isCtc) {
++      diarizeToggle.checked = false;
++      diarizeToggle.disabled = true;
++      numSpeakersRow.style.display = 'none';
++      if (parakeetDesc) parakeetDesc.textContent = 'text only \\u00B7 fastest';
++    } else {
++      diarizeToggle.disabled = false;
++      if (parakeetDesc) parakeetDesc.textContent = 'text + speaker labels \\u00B7 faster';
++    }
++  }
++
++  function updateModelSelector() {
++    if (!modelsData) return;
++    var backend = parakeetConfigured ? selectedBackend() : 'whisper';
++    var currentSel = modelSel.value;
++    modelSel.innerHTML = '';
++    modelsData.models.forEach(function(m) {
++      if (m.backend !== backend) return;
++      var opt = document.createElement('option');
++      opt.value = m.name;
++      var lbl = m.name + ' (' + m.size_mb + ' MB)';
++      if (m.downloading) lbl += ' \\u2014 downloading\\u2026';
++      else if (m.downloaded) lbl += ' \\u2713';
++      if ((backend === 'whisper' && m.name === modelsData.default) ||
++          (backend === 'parakeet' && m.is_default_parakeet)) {
++        opt.selected = true;
++      }
++      opt.textContent = lbl;
++      modelSel.appendChild(opt);
++    });
++    if (currentSel) { modelSel.value = currentSel; }
++    updateDiarizeLock();
++  }
++
++  function updateBackendUI() {
++    backendWhiskerOpt_updateSelected();
++    updateModelSelector();
++  }
++
++  if (backendWhisper && backendParakeet) {
++    [backendWhisper, backendParakeet].forEach(function(radio) {
++      radio.addEventListener('change', updateBackendUI);
++    });
++  }
++  if (modelSel) {
++    modelSel.addEventListener('change', function() {
++      if (parakeetConfigured) updateDiarizeLock();
++    });
+   }
+ 
+   function pollHealth() {
+@@ -800,22 +959,11 @@
+   // --- Models panel ---
+ 
+   function renderModels(data) {
+-    // Update selector
+-    var currentSel = modelSel.value;
+-    modelSel.innerHTML = '';
+-    data.models.forEach(function(m) {
+-      var opt = document.createElement('option');
+-      opt.value = m.name;
+-      var lbl = m.name + ' (' + m.size_mb + ' MB)';
+-      if (m.downloading) lbl += ' \\u2014 downloading\\u2026';
+-      else if (m.downloaded) lbl += ' \\u2713';
+-      opt.textContent = lbl;
+-      if (m.name === data.default) opt.selected = true;
+-      modelSel.appendChild(opt);
+-    });
+-    if (currentSel) { modelSel.value = currentSel; }
++    modelsData = data;
++    // Update selector (filtered by current backend)
++    updateModelSelector();
+ 
+-    // Render list
++    // Render list (always shows all models)
+     modelsList.innerHTML = '';
+     data.models.forEach(function(m) {
+       var row = document.createElement('div');
+@@ -824,7 +972,7 @@
+ 
+       var nameEl = document.createElement('span');
+       nameEl.className = 'model-row-name';
+-      nameEl.textContent = m.name;
++      nameEl.textContent = m.name + (m.backend === 'parakeet' ? ' (Parakeet)' : '');
+ 
+       var sizeEl = document.createElement('span');
+       sizeEl.className = 'model-row-size';
+@@ -1102,6 +1250,8 @@
+     meta.style.display = 'flex';
+     copyBtn.style.display = 'inline-block';
+     downloadBtn.style.display = 'inline-block';
++    parakeetColdStartInFlight = false;
++    backendStarting.style.display = 'none';
+     goBtn.disabled = false;
+     pollHealth();
+     fetchModels();
+@@ -1113,6 +1263,8 @@
+     result.className = 'result-area empty';
+     result.textContent = displayMsg;
+     wordTimingArea.style.display = 'none';
++    parakeetColdStartInFlight = false;
++    backendStarting.style.display = 'none';
+     goBtn.disabled = false;
+     pollHealth();
+   }
+@@ -1139,6 +1291,9 @@
+     }
+     if (ttlVal !== '') params.set('model_ttl', ttlVal);
+     if (wantsStream) params.set('stream', 'true');
++    if (parakeetConfigured) {
++      params.set('backend', selectedBackend());
++    }
+ 
+     var url = '/transcribe?' + params.toString();
+     var fd = new FormData();
+@@ -1151,7 +1306,13 @@
+     meta.style.display = 'none';
+     copyBtn.style.display = 'none';
+     downloadBtn.style.display = 'none';
+-    setStatus('Starting\\u2026');
++    if (parakeetConfigured && selectedBackend() === 'parakeet' && !parakeetReady) {
++      parakeetColdStartInFlight = true;
++      backendStarting.style.display = 'flex';
++      setStatus('Starting Parakeet backend\\u2026');
++    } else {
++      setStatus('Starting\\u2026');
++    }
+ 
+     if (!wantsStream) {
+       fetch(url, { method: 'POST', body: fd }).then(function(r) {
+diff -ruN a/test/fake-python.ts b/test/fake-python.ts
+--- a/test/fake-python.ts	2026-12-25 17:05:02.340958198 +0000
++++ b/test/fake-python.ts	2026-12-25 20:54:48.455164460 +0000
+@@ -4,7 +4,7 @@
+ import { join } from 'node:path';
+ 
+ /**
+- * Puts a fake `python3` first on PATH that stands in for the sidecar script, so their process
++ * Puts a fake `python3` first on PATH that stands in for the sidecar scripts, so their process
+  * handling can be tested without the real models. Behaviour is set with environment variables:
+  *   FAKE_EXIT=1          print an error and exit at once
+  *   FAKE_START_MS=500    take this long to become healthy
+@@ -23,7 +23,9 @@
+ const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+ setTimeout(() => require('http').createServer((req, res) => {
+   req.resume();
+-  req.on('end', () => res.end(JSON.stringify({ status: 'ok', segments: [], speakers_detected: 0 })));
++  req.on('end', () => res.end(JSON.stringify(req.url.startsWith('/pull')
++    ? { status: 'error', detail: 'disk full' }
++    : { status: 'ok', segments: [], speakers_detected: 0 })));
+ }).listen(port, '127.0.0.1'), Number(process.env.FAKE_START_MS ?? 0));
+ `);
+   chmodSync(join(dir, 'python3'), 0o755);
+diff -ruN a/test/server.test.ts b/test/server.test.ts
+--- a/test/server.test.ts	2026-12-25 20:52:31.706079048 +0000
++++ b/test/server.test.ts	2026-12-25 20:55:06.847021199 +0000
+@@ -6,9 +6,11 @@
+ import { join } from 'node:path';
+ import type { AddressInfo } from 'node:net';
+ import type { createServer as CreateServer } from '../src/server.js';
++import { freePort, installFakePython } from './fake-python.js';
+ 
+ const LIMIT = 1024 * 1024;
+ const TOKEN = 'dummy-token-for-tests';
++const python = installFakePython();
+ const home = mkdtempSync(join(tmpdir(), 'transcribe-test-'));
+ let server: ReturnType<typeof CreateServer>;
+ let url: string;
+@@ -22,6 +24,7 @@
+     hf_token: TOKEN,
+     model_ttl: 42,
+     cache_dir: join(home, 'models'),
++    parakeet_port: await freePort(),
+   }));
+   const { createServer } = await import('../src/server.js');
+   server = createServer({ maxUploadBytes: LIMIT });
+@@ -30,7 +33,12 @@
+ });
+ 
+ after(async () => {
++  await fetch(`${url}/models/unload?backend=parakeet`, { method: 'POST' });
++  for (const pid of python.spawnedPids()) {
++    try { process.kill(pid); } catch { /* already gone */ }
++  }
+   await server.close();
++  rmSync(python.dir, { recursive: true, force: true });
+   rmSync(home, { recursive: true, force: true });
+ });
+ 
+@@ -82,16 +90,14 @@
+ });
+ 
+ test('a failed download is reported by GET /models', async () => {
+-  const name = 'whisper-tiny';
+-  process.env['NODE_OPTIONS'] = '--require=/no/such/file'; // makes the download process fail at once
++  const name = 'parakeet-tdt-0.6b';
+   const started = await fetch(`${url}/models/${name}/pull`, { method: 'POST' });
+   assert.equal(started.status, 202);
+   for (;;) {
+     const { models } = await (await fetch(`${url}/models`)).json();
+     const model = models.find((m: { name: string }) => m.name === name);
+     if (!model.downloading) {
+-      delete process.env['NODE_OPTIONS'];
+-      assert.match(model.download_error, /stopped unexpectedly/);
++      assert.match(model.download_error, /disk full/);
+       assert.equal(model.downloaded, false);
+       return;
+     }
+diff -ruN a/test/sidecar.test.ts b/test/sidecar.test.ts
+--- a/test/sidecar.test.ts	2026-12-25 17:04:41.181211924 +0000
++++ b/test/sidecar.test.ts	2026-12-25 20:54:48.447662811 +0000
+@@ -2,6 +2,7 @@
+ import assert from 'node:assert/strict';
+ import { rmSync } from 'node:fs';
+ import { PyannoteSidecar } from '../src/sidecar/manager.js';
++import { ParakeetSidecar } from '../src/sidecar/parakeet.js';
+ import { freePort, installFakePython, isAlive } from './fake-python.js';
+ 
+ const python = installFakePython();
+@@ -24,7 +25,7 @@
+ test('requests during startup share one process', async () => {
+   process.env['FAKE_START_MS'] = '700';
+   const before = python.spawnedPids().length;
+-  const sidecar = new PyannoteSidecar(await freePort(), 'dummy');
++  const sidecar = new ParakeetSidecar(await freePort());
+   await Promise.all([sidecar.ensureReady(), sidecar.ensureReady(), sidecar.ensureReady()]);
+   await sidecar.ensureReady();
+   assert.equal(spawnedSince(before).length, 1);
+@@ -33,13 +34,13 @@
+ 
+ test('stop() ends the process even if it ignores SIGTERM', async () => {
+   process.env['FAKE_IGNORE_TERM'] = '1';
+-  const sidecar = new PyannoteSidecar(await freePort(), 'dummy');
++  const sidecar = new ParakeetSidecar(await freePort());
+   await sidecar.ensureReady();
+   const pid = sidecar.getSidecarPid()!;
+   assert.ok(isAlive(pid));
+   await sidecar.stop();
+   assert.ok(!isAlive(pid));
+-  assert.equal(sidecar.getStatus(), 'not_setup');
++  assert.equal(sidecar.getStatus(), 'not_configured');
+ });
+ 
+ test('a crashed sidecar is restarted on the next request', async () => {

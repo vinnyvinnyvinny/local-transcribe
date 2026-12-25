@@ -7,8 +7,8 @@ Local speech-to-text service powered by Whisper. HTTP API, browser UI, optional 
 **1. Download the compose file and create your config:**
 
 ```bash
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/main/docker-compose.yml
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/main/.env.example
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v2.0.0/docker-compose.yml
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v2.0.0/.env.example
 cp .env.example .env
 ```
 
@@ -55,7 +55,7 @@ docker compose down
 ## Quick start (single docker run)
 
 ```bash
-docker run -d --name transcribe -p 8080:8080 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe
+docker run -d --name transcribe -p 127.0.0.1:8080:8080 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:2.0.0
 ```
 
 Open http://localhost:8080 — drag and drop an audio file to transcribe.
@@ -79,8 +79,8 @@ Response:
 
 | Parameter | Values | Effect |
 |---|---|---|
-| ?model=whisper-medium | base, small, medium, large-v3 | Accuracy vs speed |
-| ?timestamps=word | word | Word-level timing |
+| ?model=whisper-medium | tiny, base, small, medium, large | Accuracy vs speed |
+| ?timestamps=word | word | Word-level timing (whisper-base or larger) |
 | ?diarize=true | true | Speaker identification (requires setup) |
 | ?num_speakers=2 | integer | Speaker count hint (improves accuracy) |
 
@@ -96,7 +96,7 @@ curl -X POST http://localhost:9876/transcribe \
 
 **Higher accuracy (larger model)**
 ```bash
-curl -X POST "http://localhost:9876/transcribe?model=whisper-large-v3" \
+curl -X POST "http://localhost:9876/transcribe?model=whisper-large" \
   -F "audio=@recording.mp3"
 ```
 
@@ -185,9 +185,23 @@ curl -X POST "http://localhost:9876/transcribe?model_ttl=300" \
 
 **Combine options freely**
 ```bash
-curl -X POST "http://localhost:9876/transcribe?model=whisper-large-v3&language=en&diarize=true&num_speakers=3&timestamps=word" \
+curl -X POST "http://localhost:9876/transcribe?model=whisper-large&language=en&diarize=true&num_speakers=3&timestamps=word" \
   -F "audio=@meeting.mp3"
 ```
+
+---
+
+## Errors
+
+Errors are JSON with an `error` message and usually a `code`. With `?stream=true`, errors found once work has started arrive as an event with `"status": "error"`.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `no_file`, `invalid_audio`, `invalid_parameter`, `model_too_small` | Something is wrong with the request |
+| 403 | `forbidden` | The request came from another website or an unknown host name — see [Network access](#network-access) |
+| 413 | `file_too_large` | The file is over 500 MB |
+| 500 | | Transcription failed; `detail` says why |
+| 503 | | Diarisation is not set up, or the model could not be downloaded |
 
 ---
 
@@ -208,7 +222,7 @@ docker compose exec transcribe node dist/cli.js diarize-setup
 
 For `docker run` (single container):
 ```bash
-docker exec transcribe node dist/cli.js diarize-setup --token YOUR_TOKEN
+docker exec -it transcribe node dist/cli.js diarize-setup   # asks for your token
 ```
 
 4. **Use it:**
@@ -239,16 +253,89 @@ Set via environment variables — add them to your `.env` file (Docker Compose) 
 
 | Variable | Default | Description |
 |---|---|---|
-| `WHISPER_MODEL` | `whisper-medium` | Default model (`whisper-tiny` / `base` / `small` / `medium` / `large-v3`) |
-| `LANGUAGE` | `auto` | Transcription language (ISO 639-1 code e.g. `en`, `fr`) or `auto` to detect |
+| `WHISPER_MODEL` | `whisper-medium` | Default model (`whisper-tiny` / `base` / `small` / `medium` / `large`) |
+| `WHISPER_LANGUAGE` | `auto` | Transcription language (ISO 639-1 code e.g. `en`, `fr`) or `auto` to detect |
 | `MODEL_TTL` | `0` | Seconds to keep model in memory after a request. `0` = unload immediately, `-1` = never unload |
+| `MEMORY_LIMIT` | `10g` | Most memory the container may use (Docker Compose) — see [Memory](#memory) |
 | `HF_TOKEN` | — | HuggingFace token — required for speaker diarisation |
-| `PORT` | `8080` | Internal container port (host port is set in `docker-compose.yml`) |
-| `WHISPER_CACHE_DIR` | `/data/whisper-models` | Path inside the container where Whisper models are cached |
+| `PORT` | `9876` | Port to reach the service on (the host port with Docker Compose; the image itself listens on `8080`) |
+| `BIND_ADDRESS` | `127.0.0.1` | Address Docker Compose publishes on — see [Network access](#network-access) |
+| `HOST` | `127.0.0.1` | Address to listen on without Docker |
+| `ALLOWED_HOSTS` | — | Extra host names to accept, comma-separated |
+| `WHISPER_CACHE_DIR` | `~/.transcribe/models` | Where Whisper models are stored without Docker. With Docker they are in the `transcribe-models` volume |
 
-All settings can also be set in `~/.transcribe/config.json` (npm installs) — environment variables take precedence.
+All settings can also be set in `~/.transcribe/config.json` (npm installs) — environment variables take precedence. An invalid environment variable stops the service from starting, with a message saying which one.
+
+## Memory
+
+Peak use depends mainly on the model, not on the length of the recording:
+
+| Model | Peak |
+|---|---|
+| whisper-base | 1.7 GB |
+| whisper-medium (default) | 7 GB |
+| whisper-large | about 13 GB (estimated) |
+
+Speaker diarisation adds about 2 GB, after Whisper has finished unless `MODEL_TTL` keeps the model loaded. Each upload is also held in memory until its turn comes.
+
+Docker Compose limits the container to 10 GB. Set `MEMORY_LIMIT=14g` for `whisper-large`. If a job reaches the limit, that job fails with an "out of memory" error and the service carries on. With Docker Desktop, the limit must also fit within the memory given to Docker in its settings.
+
+## Network access
+
+There is no login. By default only this machine can connect, and web pages on other sites are refused.
+
+### From another container
+
+| Docker setup | What to do | URL |
+|---|---|---|
+| Docker Desktop | Nothing | `http://host.docker.internal:9876` |
+| Docker Engine on Linux | Uncomment `COMPOSE_FILE` in `.env` | `http://host.docker.internal:9876` |
+| Any | Attach the calling container to the `local-transcribe` network | `http://local-transcribe:8080` |
+
+On Docker Engine, download `docker-compose.linux.yml` next to `docker-compose.yml`. The calling container also needs `--add-host host.docker.internal:host-gateway` (`extra_hosts` in Compose). If your bridge address isn't `172.17.0.1`, set `DOCKER_BRIDGE_IP` to the result of:
+
+```bash
+docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}'
+```
+
+A host firewall such as `ufw` may also need to allow containers to reach the port. The `local-transcribe` network avoids all of this.
+
+### From another device
+
+Set `BIND_ADDRESS=0.0.0.0` and leave `COMPOSE_FILE` commented out, as that address already covers the bridge. Browsers only allow recording from the microphone over HTTPS or on `localhost`; choosing a file works everywhere. Anyone on your network can then use the service. To connect by name rather than IP address, add the name to `ALLOWED_HOSTS`.
+
+## Updating
+
+The compose file names an exact version, so nothing changes until you choose to update. Read the [changelog](CHANGELOG.md), change the version in `docker-compose.yml` (or download that version's file), then:
+
+```bash
+docker compose up -d
+```
+
+To go back, restore the previous version number and run the same command.
+
+### From 1.x
+
+1. The service now runs without root access, so give it ownership of your existing models. Do this once, after downloading the new `docker-compose.yml` and before starting it:
+
+   ```bash
+   docker compose run --rm --no-deps --user root --entrypoint chown transcribe -R node:node /data
+   ```
+
+   Without this, models you already have still work, but new downloads fail. Run it from the same folder as before: the project must be called `local-transcribe` to find your existing models, which is the case if your folder has that name. If it doesn't, change `name:` in the compose file to your folder's name.
+2. Only this machine can connect by default. See [Network access](#network-access) to change that.
+3. `WHISPER_MODEL` and `MODEL_TTL` in `.env` were ignored by the old compose file and now take effect. `LANGUAGE` is now `WHISPER_LANGUAGE`.
+4. If you use speaker diarisation, run `diarize-setup` again. Its models are now kept in the volume, so they survive updates.
 
 ## Uninstall
+
+With Docker Compose (`-v` also removes downloaded models):
+
+```bash
+docker compose down -v
+```
+
+With `docker run`:
 
 ```bash
 docker rm -f transcribe
@@ -265,7 +352,7 @@ Response includes diarisation status:
 ```json
 {
   "status": "ok",
-  "version": "1.2.10",
+  "version": "2.0.0",
   "diarization": {
     "available": true,
     "status": "ready",
@@ -299,7 +386,7 @@ transcribe file recording.mp3 --timestamps --format json
 Set up diarisation on npm install:
 
 ```bash
-transcribe diarize-setup --token YOUR_HF_TOKEN
+transcribe diarize-setup   # asks for your token
 ```
 
 ### CLI reference
@@ -324,11 +411,13 @@ transcribe diarize-setup       # Set up speaker diarisation
 | whisper-base | 145 MB | Fast | Better |
 | whisper-small | 465 MB | Medium | Good |
 | whisper-medium | 1.5 GB | Slower | Great (default) |
-| whisper-large-v3 | 3 GB | Slowest | Best |
+| whisper-large | 3 GB | Slowest | Best |
+
+Pre-download a model before first use: `transcribe pull whisper-medium`
 
 ## Long audio (>20 min)
 
-Audio longer than 20 minutes is automatically split into 600-second segments with bilateral overlap to avoid Whisper's internal timestamp drift bug. A `"segmented": true` field is included in the response. Peak memory: ~115 MB per 30 minutes of audio.
+With word timestamps or diarisation on, audio longer than 20 minutes is split into 600-second segments with overlap to avoid Whisper's internal timestamp drift bug. A `"segmented": true` field is included in the response. Memory use barely changes with length; see [Memory](#memory).
 
 ## Audio quality guidance
 

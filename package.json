@@ -1,6 +1,6 @@
 {
   "name": "@vinnyvinnyvinny/local-transcribe",
-  "version": "1.2.28",
+  "version": "2.0.0",
   "description": "Lightweight local HTTP transcription service powered by Whisper — converts audio to text via a simple REST API",
   "type": "module",
   "main": "dist/index.js",
@@ -8,10 +8,12 @@
     "transcribe": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node -e \"fs.copyFileSync('src/sidecar/server.py', 'dist/sidecar/server.py')\"",
+    "prepublishOnly": "npm run build && npm test",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test test/access.test.ts test/config.test.ts test/cli.test.ts test/whisper.test.ts test/whisper-process.test.ts test/sidecar.test.ts test/server.test.ts"
   },
   "keywords": [
     "transcription",
@@ -36,7 +38,7 @@
     "url": "https://github.com/vinnyvinnyvinny/local-transcribe/issues"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.9.0"
   },
   "dependencies": {
     "@fastify/multipart": "^9.0.0",
@@ -44,11 +46,12 @@
     "async-mutex": "^0.5.0",
     "commander": "^12.1.0",
     "cosmiconfig": "^9.0.0",
-    "fastify": "^5.9.0",
+    "fastify": "^5.12.10",
     "ffmpeg-static": "^5.2.0"
   },
   "overrides": {
-    "protobufjs": "^7.6.3"
+    "protobufjs": "^7.6.6",
+    "sharp": "^0.35.5"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

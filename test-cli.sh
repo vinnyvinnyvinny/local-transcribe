@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 
 # Local Transcription Service — CLI Test Script
-# Version: 1.2.8
 # Usage: bash test-cli.sh
 
 set -uo pipefail
+
+EXPECTED_VERSION=$(node -p "require('$(cd "$(dirname "$0")" && pwd)/package.json').version")
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -76,10 +77,10 @@ wait_for_service() {
 section "1. Version check"
 # ═══════════════════════════════════════════════════════════════════════════════
 
-expect "1.2.8"
+expect "$EXPECTED_VERSION"
 VERSION=$(transcribe --version 2>&1)
 actual "$VERSION"
-if echo "$VERSION" | grep -q "1.2.8"; then
+if echo "$VERSION" | grep -qF "$EXPECTED_VERSION"; then
   pass "transcribe --version"
 else
   fail "transcribe --version — got: $VERSION"
@@ -107,10 +108,10 @@ fi
 section "3. Health check"
 # ═══════════════════════════════════════════════════════════════════════════════
 
-expect '{"status":"ok","version":"1.2.8"}'
+expect "status ok, version $EXPECTED_VERSION"
 HEALTH=$(curl -sf http://localhost:9876/health)
 actual "$HEALTH"
-if echo "$HEALTH" | grep -q '"status":"ok"' && echo "$HEALTH" | grep -q '"version":"1.2.8"'; then
+if echo "$HEALTH" | grep -q '"status":"ok"' && echo "$HEALTH" | grep -qF "\"version\":\"$EXPECTED_VERSION\""; then
   pass "GET /health"
 else
   fail "GET /health — got: $HEALTH"
@@ -273,14 +274,14 @@ section "14. Error cases"
 # ═══════════════════════════════════════════════════════════════════════════════
 
 # Invalid file (send a text file as audio via multipart)
-expect "Error JSON, no crash"
+expect "HTTP 400 with invalid_audio"
 echo "not audio" > /tmp/notaudio.txt
 INVALID_STATUS=$(curl -s -o /tmp/invalid-resp.json -w "%{http_code}" \
   -X POST http://localhost:9876/transcribe \
   -F "audio=@/tmp/notaudio.txt")
 actual "HTTP $INVALID_STATUS — $(cat /tmp/invalid-resp.json)"
-if echo "$(cat /tmp/invalid-resp.json)" | grep -qiE '"error"|"message"|"code"'; then
-  pass "Invalid file → error JSON returned (HTTP $INVALID_STATUS)"
+if [[ "$INVALID_STATUS" == "400" ]] && grep -q '"invalid_audio"' /tmp/invalid-resp.json; then
+  pass "Invalid file → 400"
 else
   fail "Invalid file → unexpected response: $(cat /tmp/invalid-resp.json)"
 fi
@@ -322,9 +323,9 @@ if [[ -z "$LONG_AUDIO" || ! -f "$LONG_AUDIO" ]]; then
 else
   note "Using: $LONG_AUDIO — this may take several minutes..."
   expect "Completes without offset errors; response includes segmented:true"
-  LONG_RESP=$(curl -sf -X POST "http://localhost:9876/transcribe?model=whisper-base" \
+  LONG_RESP=$(curl -sf -X POST "http://localhost:9876/transcribe?model=whisper-base&timestamps=word" \
     -F "audio=@$LONG_AUDIO" \
-    --max-time 600 2>&1)
+    --max-time 3600 2>&1)
   actual "$(echo "$LONG_RESP" | head -c 300)"
   if echo "$LONG_RESP" | grep -q '"transcript"'; then
     if echo "$LONG_RESP" | grep -q '"segmented":true'; then
@@ -338,7 +339,32 @@ else
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════════
-section "18. Stop service"
+section "18. CLI: transcribe file"
+# ═══════════════════════════════════════════════════════════════════════════════
+
+expect "transcribe file <audio> prints transcript to stdout"
+note "Using: $SHORT_AUDIO"
+FILE_OUT=$(transcribe file "$SHORT_AUDIO" --model whisper-tiny 2>&1)
+actual "$(echo "$FILE_OUT" | head -c 300)"
+if [[ -n "$FILE_OUT" ]]; then
+  pass "transcribe file → stdout output received"
+else
+  fail "transcribe file → no output"
+fi
+
+expect "transcribe file --output <path> writes transcript to file"
+TRANSCRIPT_FILE="/tmp/cli-transcript-test.txt"
+rm -f "$TRANSCRIPT_FILE"
+transcribe file "$SHORT_AUDIO" --model whisper-tiny --output "$TRANSCRIPT_FILE" 2>&1
+if [[ -f "$TRANSCRIPT_FILE" && -s "$TRANSCRIPT_FILE" ]]; then
+  note "File contents: $(cat "$TRANSCRIPT_FILE" | head -c 200)"
+  pass "transcribe file --output → file written with content"
+else
+  fail "transcribe file --output → file not written or empty"
+fi
+
+# ═══════════════════════════════════════════════════════════════════════════════
+section "19. Stop service"
 # ═══════════════════════════════════════════════════════════════════════════════
 
 expect "Service stops; port 9876 no longer listening"
