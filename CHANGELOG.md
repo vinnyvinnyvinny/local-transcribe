@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [2.0.0] — Unreleased
+## [2.0.0] — 2026-12-25
 
 See [Updating from 1.x](README.md#from-1x) before installing this version.
 
