@@ -4,13 +4,12 @@ import { mkdtemp, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { extname, join } from 'path';
 import { fileURLToPath } from 'url';
-import { modelByName } from '../models.js';
 import { terminate } from '../sidecar/process.js';
-import type { ModelInfo, ProgressEvent, TranscribeOptions, TranscriptionBackend, TranscriptResult } from './types.js';
-import type { WorkerReply, WorkerRequest } from './whisper-worker.js';
+import type { ProgressEvent, TranscribeOptions, TranscriptResult } from './types.js';
+import type { WorkerReply, WorkerRequest } from './speech-worker.js';
 
 // .ts when run through tsx, .js once built.
-const WORKER = fileURLToPath(new URL(`./whisper-worker${extname(import.meta.url)}`, import.meta.url));
+const WORKER = fileURLToPath(new URL(`./speech-worker${extname(import.meta.url)}`, import.meta.url));
 
 function run(
   child: ChildProcess,
@@ -30,7 +29,7 @@ function run(
       else settle(() => reject(new Error(reply.message)));
     };
     const onExit = (code: number | null, signal: string | null) => settle(() => reject(new Error(
-      `Whisper stopped unexpectedly (${signal ?? `exit code ${code}`})${signal === 'SIGKILL' ? ' — it may have run out of memory' : ''}.`,
+      `The speech model stopped unexpectedly (${signal ?? `exit code ${code}`})${signal === 'SIGKILL' ? ' — it may have run out of memory' : ''}.`,
     )));
     const onError = (err: Error) => settle(() => reject(err));
     child.on('message', onMessage);
@@ -41,29 +40,20 @@ function run(
 }
 
 /**
- * Whisper in a child process, so the HTTP server stays responsive while it works.
+ * A speech model in a child process, so the HTTP server stays responsive while it works.
  * The process lives as long as the model should stay in memory: ending it is what unloads the model.
  * Callers must not overlap transcribe() calls.
  */
-export class WhisperProcess implements TranscriptionBackend {
+export class SpeechProcess {
   private child: ChildProcess | null = null;
   private currentModel: string | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
-
-  async isAvailable(): Promise<boolean> {
-    return true;
-  }
-
-  modelInfo(): ModelInfo {
-    const known = this.currentModel ? modelByName(this.currentModel) : undefined;
-    return { name: known?.name ?? 'whisper', xenova_id: known?.xenova_id ?? '', size_mb: known?.size_mb ?? 0 };
-  }
 
   loadedModel(): string | null {
     return this.currentModel;
   }
 
-  async transcribe(audio: Buffer, options: TranscribeOptions): Promise<TranscriptResult> {
+  async transcribe(audio: Buffer, options: TranscribeOptions & { model: string }): Promise<TranscriptResult> {
     const { onProgress, modelTtl = 0, ...workerOptions } = options;
     this.clearIdleTimer();
 
@@ -74,7 +64,7 @@ export class WhisperProcess implements TranscriptionBackend {
       const audioPath = join(dir, 'audio');
       await writeFile(audioPath, audio);
       const result = await run(this.ensureChild(), { type: 'transcribe', audioPath, options: workerOptions }, event => {
-        if (event.status === 'transcribing') this.currentModel = options.model ?? null;
+        if (event.status === 'transcribing') this.currentModel = options.model;
         onProgress?.(event);
       });
       return result!;
@@ -88,7 +78,7 @@ export class WhisperProcess implements TranscriptionBackend {
   }
 
   /** Download a model in a separate process, so it can run alongside a transcription. */
-  async pullModel(model: string, cacheDir?: string): Promise<void> {
+  async pullModel(model: string, cacheDir: string): Promise<void> {
     const child = fork(WORKER);
     try {
       await run(child, { type: 'pull', model, cacheDir });
@@ -121,7 +111,7 @@ export class WhisperProcess implements TranscriptionBackend {
   private scheduleUnload(ttlSeconds: number): void {
     this.clearIdleTimer();
     this.idleTimer = setTimeout(() => {
-      console.log(`[whisper] Idle for ${ttlSeconds}s — unloading model.`);
+      console.log(`[server] Idle for ${ttlSeconds}s — unloading model.`);
       void this.unload();
     }, ttlSeconds * 1000);
     this.idleTimer.unref();

@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.1.0] — 2026-12-26
+
+See [Updating from 2.0](README.md#from-20): the default model has changed, and most Whisper models are downloaded again.
+
+### Added
+
+- **Parakeet** — `parakeet-v3` is NVIDIA's Parakeet TDT 0.6B v3. It is about as accurate as `whisper-medium` and several times faster, for 25 European languages. Word timestamps, diarisation and streaming all work.
+- **`languages` in `GET /models`** — the languages a model is limited to, or `null`.
+
+### Changed
+
+- **Parakeet is the default model** instead of `whisper-medium`. It knows only 25 European languages and doesn't report which one it heard. Set `WHISPER_MODEL=whisper-medium` to keep the old default.
+- **Whisper runs on a new version of its library**, `@huggingface/transformers` 4, and hears recordings phrase by phrase instead of in overlapping pieces. In tests, `whisper-medium` peaked at 3.5 GB instead of 8 GB and was about a third faster.
+- **Word timestamps cost little extra time** — they used to take several times longer than plain text.
+- **Default memory limit** lowered from 10 GB to 6 GB. `whisper-large` needs `MEMORY_LIMIT=14g`.
+
+### Removed
+
+- **`segmented` and `timestamp_note`** in responses. Long recordings no longer need special treatment.
+
+---
+
 ## [2.0.0] — 2026-12-25
 
 See [Updating from 1.x](README.md#from-1x) before installing this version.

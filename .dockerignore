@@ -4,5 +4,4 @@ dist
 .env.*
 *.log
 .git
-parakeet.patch
 *.tgz

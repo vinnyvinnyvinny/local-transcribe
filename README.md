@@ -1,14 +1,14 @@
 # local-transcribe
 
-Local speech-to-text service powered by Whisper. HTTP API, browser UI, optional speaker diarisation.
+Local speech-to-text service powered by Whisper and Parakeet. HTTP API, browser UI, optional speaker diarisation.
 
 ## Quick start (Docker Compose)
 
 **1. Download the compose file and create your config:**
 
 ```bash
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v2.0.0/docker-compose.yml
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v2.0.0/.env.example
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v2.1.0/docker-compose.yml
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v2.1.0/.env.example
 cp .env.example .env
 ```
 
@@ -55,7 +55,7 @@ docker compose down
 ## Quick start (single docker run)
 
 ```bash
-docker run -d --name transcribe -p 127.0.0.1:8080:8080 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:2.0.0
+docker run -d --name transcribe -p 127.0.0.1:8080:8080 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:2.1.0
 ```
 
 Open http://localhost:8080 — drag and drop an audio file to transcribe.
@@ -72,15 +72,15 @@ curl -X POST http://localhost:9876/transcribe -F "audio=@meeting.mp3"
 
 Response:
 ```json
-{ "transcript": "Hello, how are you?", "duration_ms": 3200, "model_used": "whisper-base", "language": "en" }
+{ "transcript": "Hello, how are you?", "duration_ms": 3200, "model_used": "parakeet-v3", "language": "auto" }
 ```
 
 ## Options
 
 | Parameter | Values | Effect |
 |---|---|---|
-| ?model=whisper-medium | tiny, base, small, medium, large | Accuracy vs speed |
-| ?timestamps=word | word | Word-level timing (whisper-base or larger) |
+| ?model=whisper-medium | see [Models](#models) | Which model to use |
+| ?timestamps=word | word | Word-level timing (any model except whisper-tiny) |
 | ?diarize=true | true | Speaker identification (requires setup) |
 | ?num_speakers=2 | integer | Speaker count hint (improves accuracy) |
 
@@ -100,9 +100,9 @@ curl -X POST "http://localhost:9876/transcribe?model=whisper-large" \
   -F "audio=@recording.mp3"
 ```
 
-**Force a language (skip auto-detection)**
+**A language Parakeet doesn't know** (see [Models](#models))
 ```bash
-curl -X POST "http://localhost:9876/transcribe?language=fr" \
+curl -X POST "http://localhost:9876/transcribe?model=whisper-medium&language=ja" \
   -F "audio=@recording.mp3"
 ```
 
@@ -197,7 +197,7 @@ Errors are JSON with an `error` message and usually a `code`. With `?stream=true
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 400 | `no_file`, `invalid_audio`, `invalid_parameter`, `model_too_small` | Something is wrong with the request |
+| 400 | `no_file`, `invalid_audio`, `invalid_parameter`, `model_too_small`, `unsupported_language` | Something is wrong with the request |
 | 403 | `forbidden` | The request came from another website or an unknown host name — see [Network access](#network-access) |
 | 413 | `file_too_large` | The file is over 500 MB |
 | 500 | | Transcription failed; `detail` says why |
@@ -253,16 +253,16 @@ Set via environment variables — add them to your `.env` file (Docker Compose) 
 
 | Variable | Default | Description |
 |---|---|---|
-| `WHISPER_MODEL` | `whisper-medium` | Default model (`whisper-tiny` / `base` / `small` / `medium` / `large`) |
+| `WHISPER_MODEL` | `parakeet-v3` | Default model — any name from [Models](#models) |
 | `WHISPER_LANGUAGE` | `auto` | Transcription language (ISO 639-1 code e.g. `en`, `fr`) or `auto` to detect |
 | `MODEL_TTL` | `0` | Seconds to keep model in memory after a request. `0` = unload immediately, `-1` = never unload |
-| `MEMORY_LIMIT` | `10g` | Most memory the container may use (Docker Compose) — see [Memory](#memory) |
+| `MEMORY_LIMIT` | `6g` | Most memory the container may use (Docker Compose) — see [Memory](#memory) |
 | `HF_TOKEN` | — | HuggingFace token — required for speaker diarisation |
 | `PORT` | `9876` | Port to reach the service on (the host port with Docker Compose; the image itself listens on `8080`) |
 | `BIND_ADDRESS` | `127.0.0.1` | Address Docker Compose publishes on — see [Network access](#network-access) |
 | `HOST` | `127.0.0.1` | Address to listen on without Docker |
 | `ALLOWED_HOSTS` | — | Extra host names to accept, comma-separated |
-| `WHISPER_CACHE_DIR` | `~/.transcribe/models` | Where Whisper models are stored without Docker. With Docker they are in the `transcribe-models` volume |
+| `WHISPER_CACHE_DIR` | `~/.transcribe/models` | Where speech models are stored without Docker. With Docker they are in the `transcribe-models` volume |
 
 All settings can also be set in `~/.transcribe/config.json` (npm installs) — environment variables take precedence. An invalid environment variable stops the service from starting, with a message saying which one.
 
@@ -272,13 +272,14 @@ Peak use depends mainly on the model, not on the length of the recording:
 
 | Model | Peak |
 |---|---|
-| whisper-base | 1.7 GB |
-| whisper-medium (default) | 7 GB |
-| whisper-large | about 13 GB (estimated) |
+| whisper-base | 1 GB |
+| whisper-medium | 3.5 GB |
+| whisper-large | 11 GB |
+| parakeet-v3 (default) | 2.5 GB |
 
-Speaker diarisation adds about 2 GB, after Whisper has finished unless `MODEL_TTL` keeps the model loaded. Each upload is also held in memory until its turn comes.
+Speaker diarisation adds about 2 GB, after transcription has finished unless `MODEL_TTL` keeps the model loaded. Each upload is also held in memory until its turn comes.
 
-Docker Compose limits the container to 10 GB. Set `MEMORY_LIMIT=14g` for `whisper-large`. If a job reaches the limit, that job fails with an "out of memory" error and the service carries on. With Docker Desktop, the limit must also fit within the memory given to Docker in its settings.
+Docker Compose limits the container to 6 GB. Set `MEMORY_LIMIT=14g` for `whisper-large`. If a job reaches the limit, that job fails with an "out of memory" error and the service carries on. With Docker Desktop, the limit must also fit within the memory given to Docker in its settings.
 
 ## Network access
 
@@ -314,7 +315,22 @@ docker compose up -d
 
 To go back, restore the previous version number and run the same command.
 
+### From 2.0
+
+- The default model is now `parakeet-v3`, which is downloaded on first use (630 MB). It knows only 25 European languages and reports `language` as `auto`; see [Models](#models). To keep the old default, set `WHISPER_MODEL=whisper-medium`. If `WHISPER_LANGUAGE` is a language Parakeet doesn't know, you need to, or requests that don't choose a model are refused.
+- `whisper-tiny`, `base`, `small` and `medium` use new model files, which are downloaded on first use (`medium`: 940 MB). `whisper-large` keeps its files.
+- The old files are no longer used. To remove them and free the space:
+
+  ```bash
+  docker compose exec transcribe sh -c 'rm -rf /data/whisper-models/Xenova/whisper-tiny /data/whisper-models/Xenova/whisper-base /data/whisper-models/Xenova/whisper-small /data/whisper-models/Xenova/whisper-medium'
+  ```
+
+  Without Docker, they are in `~/.transcribe/models/Xenova`. Keep them if you might go back to 2.0.
+
 ### From 1.x
+
+Coming from 1.x, the notes for 2.0 above apply too.
+
 
 1. The service now runs without root access, so give it ownership of your existing models. Do this once, after downloading the new `docker-compose.yml` and before starting it:
 
@@ -352,7 +368,7 @@ Response includes diarisation status:
 ```json
 {
   "status": "ok",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "diarization": {
     "available": true,
     "status": "ready",
@@ -395,7 +411,7 @@ transcribe diarize-setup   # asks for your token
 transcribe start               # Start the service (default port 9876)
 transcribe start --port 8080   # Start on a custom port
 transcribe stop                # Stop the service
-transcribe pull whisper-medium # Pre-download a model
+transcribe pull parakeet-v3    # Pre-download a model
 transcribe models              # List models and download status
 transcribe unload              # Unload model from memory
 transcribe config              # Print current config
@@ -405,19 +421,27 @@ transcribe diarize-setup       # Set up speaker diarisation
 
 ## Models
 
-| Model | Size | Speed | Accuracy |
-|---|---|---|---|
-| whisper-tiny | 75 MB | Fastest | Good |
-| whisper-base | 145 MB | Fast | Better |
-| whisper-small | 465 MB | Medium | Good |
-| whisper-medium | 1.5 GB | Slower | Great (default) |
-| whisper-large | 3 GB | Slowest | Best |
+| Model | Download | Speed | Accuracy | Languages |
+|---|---|---|---|---|
+| whisper-tiny | 40 MB | Fastest | Basic | 99 |
+| whisper-base | 75 MB | Fast | Good | 99 |
+| whisper-small | 240 MB | Medium | Better | 99 |
+| whisper-medium | 940 MB | Slow | Great | 99 |
+| whisper-large | 1.5 GB | Slowest | Best | 99 |
+| parakeet-v3 (default) | 630 MB | Fast | Great | 25 European |
 
-Pre-download a model before first use: `transcribe pull whisper-medium`
+**Parakeet** is about as accurate as `whisper-medium` and several times faster. For other languages, use a Whisper model with `?model=`, or make one the default with `WHISPER_MODEL=whisper-medium`. Before relying on Parakeet:
 
-## Long audio (>20 min)
+- It knows Bulgarian, Croatian, Czech, Danish, Dutch, English, Estonian, Finnish, French, German, Greek, Hungarian, Italian, Latvian, Lithuanian, Maltese, Polish, Portuguese, Romanian, Russian, Slovak, Slovenian, Spanish, Swedish and Ukrainian. **Speech in any other language comes out as nonsense**, without an error, unless you name the language with `?language=`.
+- It works out the language itself but doesn't say which it was, so `language` in the response is `auto` unless you set it. Setting it doesn't change the transcript.
 
-With word timestamps or diarisation on, audio longer than 20 minutes is split into 600-second segments with overlap to avoid Whisper's internal timestamp drift bug. A `"segmented": true` field is included in the response. Memory use barely changes with length; see [Memory](#memory).
+Parakeet TDT 0.6B v3 is by NVIDIA, [converted by istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx) and licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It is downloaded from Hugging Face when first used.
+
+Pre-download a model before first use: `transcribe pull parakeet-v3`
+
+## Long audio
+
+Recordings can be any length, up to the 500 MB upload limit. They are heard in windows of 30 seconds (Whisper) or 60 seconds (Parakeet), so memory use barely changes with length; see [Memory](#memory). Both engines check for speech that was passed over and hear it again.
 
 ## Audio quality guidance
 

@@ -22,7 +22,9 @@ test "$(docker exec "$name" id -u)" != 0
 docker exec "$name" python3 -W ignore -c 'import fastapi, uvicorn; from pyannote.audio import Pipeline'
 docker exec "$name" test -f dist/sidecar/server.py
 
-result=$(curl -fsS --max-time 600 "$url/transcribe?model=whisper-base&language=en&timestamps=word" -F audio=@test/fixtures/speech.mp3)
-echo "$result"
-jq -e '(.transcript | ascii_downcase | contains("quick brown fox")) and (.words | length) > 10' <<<"$result" >/dev/null
+for model in whisper-base parakeet-v3; do
+  result=$(curl -fsS --max-time 600 "$url/transcribe?model=$model&timestamps=word" -F audio=@test/fixtures/speech.mp3)
+  echo "$result"
+  jq -e '(.transcript | ascii_downcase | contains("quick brown fox")) and (.words | length) > 10' <<<"$result" >/dev/null
+done
 echo "Smoke test passed: $1"

@@ -25,7 +25,7 @@ test('environment variables take precedence over the config file, then defaults 
   assert.equal(config.model_ttl, 0);
   assert.equal(config.hf_token, 'from-env');
   assert.equal(config.language, 'fr');
-  assert.equal(config.default_model, 'whisper-medium');
+  assert.equal(config.default_model, 'parakeet-v3');
 });
 
 test('empty variables, as Docker Compose passes for unset ones, change nothing', async () => {

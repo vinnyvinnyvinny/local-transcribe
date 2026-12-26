@@ -5,9 +5,10 @@ import { loadConfig, wholeNumber } from './config.js';
 import { languageCode } from './languages.js';
 import { KNOWN_MODELS, modelByName, isModelDownloaded } from './models.js';
 import { refusalReason } from './access.js';
-import { WhisperProcess } from './backends/whisper-process.js';
+import { SpeechProcess } from './backends/speech-process.js';
 import type { ProgressEvent } from './backends/types.js';
-import { ERR_BAD_AUDIO, ERR_BUG551, ERR_TINY_MODEL } from './backends/whisper.js';
+import { ERR_BAD_AUDIO } from './audio.js';
+import { ERR_BUG551, ERR_TINY_MODEL } from './backends/whisper.js';
 import { PyannoteSidecar } from './sidecar/manager.js';
 import { alignWordsToDiarisation } from './diarize.js';
 import { UI_HTML } from './ui.js';
@@ -23,7 +24,7 @@ try {
   version = pkg.version;
 } catch { /* ignore */ }
 
-const whisperBackend = new WhisperProcess();
+const speech = new SpeechProcess();
 const mutex = new Mutex();
 
 // Pyannote sidecar singleton — instantiated lazily on first diarize request.
@@ -99,7 +100,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     return {
       status: 'ok',
       version,
-      loaded_model: whisperBackend.loadedModel(),
+      loaded_model: speech.loadedModel(),
       config: publicConfig,
       diarization: {
         available: scStatus === 'ready',
@@ -115,10 +116,11 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
 
   server.get('/models', async () => {
     const config = await loadConfig();
-    const loadedModel = whisperBackend.loadedModel();
+    const loadedModel = speech.loadedModel();
     const models = KNOWN_MODELS.map(m => ({
       name: m.name,
       size_mb: m.size_mb,
+      languages: m.languages ?? null,
       downloaded: isModelDownloaded(m, config.cache_dir),
       downloading: pulls.has(m.name),
       download_error: pullErrors.get(m.name) ?? null,
@@ -130,8 +132,8 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
   server.post('/models/unload', async (request, reply) => {
     // Wait for the current job rather than pulling the model out from under it.
     const loadedModel = await mutex.runExclusive(async () => {
-      const loaded = whisperBackend.loadedModel();
-      if (loaded) await whisperBackend.unload();
+      const loaded = speech.loadedModel();
+      if (loaded) await speech.unload();
       return loaded;
     });
     if (!loadedModel) {
@@ -156,7 +158,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
       return reply.status(200).send({ status: 'already_downloaded', model: name });
     }
 
-    startPull(name, () => whisperBackend.pullModel(known.name, config.cache_dir));
+    startPull(name, () => speech.pullModel(known.name, config.cache_dir));
     return reply.status(202).send({ status: 'downloading', model: name });
   });
 
@@ -190,9 +192,16 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     if (modelTtl === undefined) return invalid('model_ttl', 'a number of seconds, or -1 to never unload');
 
     const requestedModel = query['model'] || config.default_model;
-    const modelName = modelByName(requestedModel)?.name;
-    if (!modelName) {
+    const model = modelByName(requestedModel);
+    if (!model) {
       return reply.status(400).send({ error: `Unknown model: ${requestedModel}. Use GET /models to list available models.` });
+    }
+    const modelName = model.name;
+    if (language !== 'auto' && model.languages && !model.languages.includes(language)) {
+      return reply.status(400).send({
+        error: `${modelName} does not support this language: ${language}. Use a Whisper model, such as ?model=whisper-medium, or one of: ${model.languages.join(', ')}.`,
+        code: 'unsupported_language',
+      });
     }
     if ((wantsWordTimestamps || wantsDiarize) && modelName === 'whisper-tiny') {
       return reply.status(400).send({
@@ -281,7 +290,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
         }
       }
 
-      const result = await whisperBackend.transcribe(audioBuffer, {
+      const result = await speech.transcribe(audioBuffer, {
         model: modelName,
         language,
         cacheDir: config.cache_dir,
@@ -343,7 +352,7 @@ export async function startServer(port?: number): Promise<void> {
     if (stopping) return;
     stopping = true;
     console.log('[server] Shutting down');
-    await Promise.all([whisperBackend.unload(), sidecar?.stop()]);
+    await Promise.all([speech.unload(), sidecar?.stop()]);
     process.exit(0);
   };
   process.on('SIGTERM', shutdown);
