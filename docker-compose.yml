@@ -3,7 +3,7 @@ name: local-transcribe
 services:
   transcribe:
     # Pinned on purpose, so updating is a choice. See "Updating" in the README.
-    image: ghcr.io/vinnyvinnyvinny/local-transcribe:2.1.0
+    image: ghcr.io/vinnyvinnyvinny/local-transcribe:2.2.0
     ports:
       # Only this machine can connect, unless BIND_ADDRESS is changed.
       # PORT in .env changes the host port; the container always uses 8080.

@@ -1,6 +1,6 @@
 {
   "name": "@vinnyvinnyvinny/local-transcribe",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Lightweight local HTTP transcription service powered by Whisper and Parakeet — converts audio to text via a simple REST API",
   "type": "module",
   "main": "dist/index.js",
