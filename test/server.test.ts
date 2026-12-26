@@ -112,6 +112,7 @@ test('bad requests are answered with 400 and a code, not a server error', async 
     assert.equal(body['code'], 'invalid_parameter', query);
   }
   assert.equal((await upload(10, '?model=huge')).status, 400);
+  assert.equal((await upload(10, '?language=ja')).body['code'], 'unsupported_language');
   assert.equal((await upload(10, '?model=parakeet-v3&language=ja')).body['code'], 'unsupported_language');
   assert.equal((await upload(10, '?model=parakeet-v3&language=fr')).body['code'], 'invalid_audio');
   assert.equal((await upload(10, '?language=en&language=fr&model=whisper-tiny')).body['code'], 'invalid_audio');

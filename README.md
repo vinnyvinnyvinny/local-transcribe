@@ -72,15 +72,15 @@ curl -X POST http://localhost:9876/transcribe -F "audio=@meeting.mp3"
 
 Response:
 ```json
-{ "transcript": "Hello, how are you?", "duration_ms": 3200, "model_used": "whisper-base", "language": "en" }
+{ "transcript": "Hello, how are you?", "duration_ms": 3200, "model_used": "parakeet-v3", "language": "auto" }
 ```
 
 ## Options
 
 | Parameter | Values | Effect |
 |---|---|---|
-| ?model=parakeet-v3 | see [Models](#models) | Which model to use |
-| ?timestamps=word | word | Word-level timing (whisper-base or larger) |
+| ?model=whisper-medium | see [Models](#models) | Which model to use |
+| ?timestamps=word | word | Word-level timing (any model except whisper-tiny) |
 | ?diarize=true | true | Speaker identification (requires setup) |
 | ?num_speakers=2 | integer | Speaker count hint (improves accuracy) |
 
@@ -100,9 +100,9 @@ curl -X POST "http://localhost:9876/transcribe?model=whisper-large" \
   -F "audio=@recording.mp3"
 ```
 
-**Force a language (skip auto-detection)**
+**A language Parakeet doesn't know** (see [Models](#models))
 ```bash
-curl -X POST "http://localhost:9876/transcribe?language=fr" \
+curl -X POST "http://localhost:9876/transcribe?model=whisper-medium&language=ja" \
   -F "audio=@recording.mp3"
 ```
 
@@ -253,7 +253,7 @@ Set via environment variables — add them to your `.env` file (Docker Compose) 
 
 | Variable | Default | Description |
 |---|---|---|
-| `WHISPER_MODEL` | `whisper-medium` | Default model — any name from [Models](#models), including `parakeet-v3` |
+| `WHISPER_MODEL` | `parakeet-v3` | Default model — any name from [Models](#models) |
 | `WHISPER_LANGUAGE` | `auto` | Transcription language (ISO 639-1 code e.g. `en`, `fr`) or `auto` to detect |
 | `MODEL_TTL` | `0` | Seconds to keep model in memory after a request. `0` = unload immediately, `-1` = never unload |
 | `MEMORY_LIMIT` | `6g` | Most memory the container may use (Docker Compose) — see [Memory](#memory) |
@@ -273,9 +273,9 @@ Peak use depends mainly on the model, not on the length of the recording:
 | Model | Peak |
 |---|---|
 | whisper-base | 1 GB |
-| whisper-medium (default) | 3.5 GB |
+| whisper-medium | 3.5 GB |
 | whisper-large | 11 GB |
-| parakeet-v3 | 2.5 GB |
+| parakeet-v3 (default) | 2.5 GB |
 
 Speaker diarisation adds about 2 GB, after transcription has finished unless `MODEL_TTL` keeps the model loaded. Each upload is also held in memory until its turn comes.
 
@@ -317,6 +317,7 @@ To go back, restore the previous version number and run the same command.
 
 ### From 2.0
 
+- The default model is now `parakeet-v3`, which is downloaded on first use (630 MB). It knows only 25 European languages and reports `language` as `auto`; see [Models](#models). To keep the old default, set `WHISPER_MODEL=whisper-medium`. If `WHISPER_LANGUAGE` is a language Parakeet doesn't know, you need to, or requests that don't choose a model are refused.
 - `whisper-tiny`, `base`, `small` and `medium` use new model files, which are downloaded on first use (`medium`: 940 MB). `whisper-large` keeps its files.
 - The old files are no longer used. To remove them and free the space:
 
@@ -410,7 +411,7 @@ transcribe diarize-setup   # asks for your token
 transcribe start               # Start the service (default port 9876)
 transcribe start --port 8080   # Start on a custom port
 transcribe stop                # Stop the service
-transcribe pull whisper-medium # Pre-download a model
+transcribe pull parakeet-v3    # Pre-download a model
 transcribe models              # List models and download status
 transcribe unload              # Unload model from memory
 transcribe config              # Print current config
@@ -425,18 +426,18 @@ transcribe diarize-setup       # Set up speaker diarisation
 | whisper-tiny | 40 MB | Fastest | Basic | 99 |
 | whisper-base | 75 MB | Fast | Good | 99 |
 | whisper-small | 240 MB | Medium | Better | 99 |
-| whisper-medium (default) | 940 MB | Slow | Great | 99 |
+| whisper-medium | 940 MB | Slow | Great | 99 |
 | whisper-large | 1.5 GB | Slowest | Best | 99 |
-| parakeet-v3 | 630 MB | Fast | Great | 25 European |
+| parakeet-v3 (default) | 630 MB | Fast | Great | 25 European |
 
-**Parakeet** is about as accurate as `whisper-medium` and several times faster. To make it the default, set `WHISPER_MODEL=parakeet-v3`. Before you do:
+**Parakeet** is about as accurate as `whisper-medium` and several times faster. For other languages, use a Whisper model with `?model=`, or make one the default with `WHISPER_MODEL=whisper-medium`. Before relying on Parakeet:
 
 - It knows Bulgarian, Croatian, Czech, Danish, Dutch, English, Estonian, Finnish, French, German, Greek, Hungarian, Italian, Latvian, Lithuanian, Maltese, Polish, Portuguese, Romanian, Russian, Slovak, Slovenian, Spanish, Swedish and Ukrainian. **Speech in any other language comes out as nonsense**, without an error, unless you name the language with `?language=`.
 - It works out the language itself but doesn't say which it was, so `language` in the response is `auto` unless you set it. Setting it doesn't change the transcript.
 
 Parakeet TDT 0.6B v3 is by NVIDIA, [converted by istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx) and licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It is downloaded from Hugging Face when first used.
 
-Pre-download a model before first use: `transcribe pull whisper-medium`
+Pre-download a model before first use: `transcribe pull parakeet-v3`
 
 ## Long audio
 

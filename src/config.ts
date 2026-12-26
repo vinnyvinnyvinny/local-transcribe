@@ -57,7 +57,7 @@ function fromEnvironment(): Partial<ServiceConfig> {
 
 const DEFAULT_CONFIG: ServiceConfig = {
   port: 9876,
-  default_model: 'whisper-medium',
+  default_model: 'parakeet-v3',
   cache_dir: join(homedir(), '.transcribe', 'models'),
   // The old name for WHISPER_LANGUAGE. Many Linux systems use it for their own locale settings, such
   // as "en_GB:en", so it only counts when it is a plain language code and nothing else sets one.

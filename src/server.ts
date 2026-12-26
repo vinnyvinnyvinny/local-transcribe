@@ -199,7 +199,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     const modelName = model.name;
     if (language !== 'auto' && model.languages && !model.languages.includes(language)) {
       return reply.status(400).send({
-        error: `${modelName} does not support this language: ${language}. Use a Whisper model, or one of: ${model.languages.join(', ')}.`,
+        error: `${modelName} does not support this language: ${language}. Use a Whisper model, such as ?model=whisper-medium, or one of: ${model.languages.join(', ')}.`,
         code: 'unsupported_language',
       });
     }

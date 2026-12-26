@@ -14,7 +14,7 @@ services:
           - local-transcribe
     environment:
       - HF_TOKEN=${HF_TOKEN:-}
-      - WHISPER_MODEL=${WHISPER_MODEL:-whisper-medium}
+      - WHISPER_MODEL=${WHISPER_MODEL:-parakeet-v3}
       - WHISPER_LANGUAGE=${WHISPER_LANGUAGE:-auto}
       - MODEL_TTL=${MODEL_TTL:-0}
       - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
