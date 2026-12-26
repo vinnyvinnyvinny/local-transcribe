@@ -148,6 +148,8 @@ program
       process.exit(1);
     }
 
+    // As in speech-process.ts: this command loads ONNX Runtime in its own process.
+    process.env['ORT_DISABLE_TELEMETRY'] = '1';
     const { downloadModel } = await import('./backends/engines.js');
     console.log(`Downloading ${modelName} (${known.size_mb} MB) to ${config.cache_dir}…`);
     console.log('This may take a few minutes for larger models.');

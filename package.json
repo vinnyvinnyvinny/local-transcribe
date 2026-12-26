@@ -13,7 +13,7 @@
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "lint": "tsc --noEmit",
-    "test": "tsx --test test/access.test.ts test/config.test.ts test/cli.test.ts test/whisper.test.ts test/parakeet.test.ts test/speech-process.test.ts test/sidecar.test.ts test/server.test.ts"
+    "test": "tsx --test test/access.test.ts test/config.test.ts test/cli.test.ts test/whisper.test.ts test/parakeet.test.ts test/speech-process.test.ts test/telemetry.test.ts test/sidecar.test.ts test/server.test.ts"
   },
   "keywords": [
     "transcription",

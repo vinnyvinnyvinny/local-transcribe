@@ -11,6 +11,11 @@ import type { WorkerReply, WorkerRequest } from './speech-worker.js';
 // .ts when run through tsx, .js once built.
 const WORKER = fileURLToPath(new URL(`./speech-worker${extname(import.meta.url)}`, import.meta.url));
 
+function forkWorker(): ChildProcess {
+  // ONNX Runtime otherwise sends usage events to Microsoft. It must be told before it loads.
+  return fork(WORKER, { env: { ...process.env, ORT_DISABLE_TELEMETRY: '1' } });
+}
+
 function run(
   child: ChildProcess,
   request: WorkerRequest,
@@ -79,7 +84,7 @@ export class SpeechProcess {
 
   /** Download a model in a separate process, so it can run alongside a transcription. */
   async pullModel(model: string, cacheDir: string): Promise<void> {
-    const child = fork(WORKER);
+    const child = forkWorker();
     try {
       await run(child, { type: 'pull', model, cacheDir });
     } finally {
@@ -97,7 +102,7 @@ export class SpeechProcess {
 
   private ensureChild(): ChildProcess {
     if (this.child) return this.child;
-    const child = fork(WORKER);
+    const child = forkWorker();
     child.on('exit', () => {
       if (this.child === child) {
         this.child = null;

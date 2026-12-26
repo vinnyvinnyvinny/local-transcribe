@@ -266,6 +266,10 @@ Set via environment variables — add them to your `.env` file (Docker Compose) 
 
 All settings can also be set in `~/.transcribe/config.json` (npm installs) — environment variables take precedence. An invalid environment variable stops the service from starting, with a message saying which one.
 
+## Privacy
+
+Audio and transcripts stay on your machine. ONNX Runtime, which runs the speech models, can send usage data to Microsoft; the service turns that off.
+
 ## Memory
 
 Peak use depends mainly on the model, not on the length of the recording:

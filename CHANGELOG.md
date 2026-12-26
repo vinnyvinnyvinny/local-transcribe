@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- **ONNX Runtime's usage reporting to Microsoft is turned off explicitly.** In 2.1.0 it was already off, but only because another library happened to do it.
+
+---
+
 ## [2.1.0] — 2026-12-26
 
 See [Updating from 2.0](README.md#from-20): the default model has changed, and most Whisper models are downloaded again.
