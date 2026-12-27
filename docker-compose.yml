@@ -6,8 +6,8 @@ services:
     image: ghcr.io/vinnyvinnyvinny/local-transcribe:2.3.2
     ports:
       # Only this machine can connect, unless BIND_ADDRESS is changed.
-      # PORT in .env changes the host port; the container always uses 8080.
-      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-9876}:8080"
+      # PORT in .env changes the host port; the container always uses 9876.
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-9876}:9876"
     networks:
       default:
         aliases:
@@ -26,7 +26,7 @@ services:
     memswap_limit: ${MEMORY_LIMIT:-6g}
     restart: unless-stopped
 
-# A fixed name, so other containers can join and call http://local-transcribe:8080.
+# A fixed name, so other containers can join and call http://local-transcribe:9876.
 networks:
   default:
     name: local-transcribe

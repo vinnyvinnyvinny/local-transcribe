@@ -8,7 +8,7 @@ services:
     image: local-transcribe:dev
     build: .
     ports: !override
-      - "127.0.0.1:${DEV_PORT:-9880}:8080"
+      - "127.0.0.1:${DEV_PORT:-9880}:9876"
     restart: "no"
 
 networks:

@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 
 name="local-transcribe-smoke-$$"
 trap 'docker logs "$name" || true; docker rm -f -v "$name" >/dev/null' EXIT
-docker run -d --name "$name" --memory 4g -e AUTO_DOWNLOAD=true -p 127.0.0.1::8080 "$1" >/dev/null
-url="http://$(docker port "$name" 8080/tcp)"
+docker run -d --name "$name" --memory 4g -e AUTO_DOWNLOAD=true -p 127.0.0.1::9876 "$1" >/dev/null
+url="http://$(docker port "$name" 9876/tcp)"
 
 for _ in $(seq 60); do
   curl -fs "$url/health" >/dev/null && break

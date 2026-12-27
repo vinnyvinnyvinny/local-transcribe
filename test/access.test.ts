@@ -8,7 +8,7 @@ const allowed: Array<[string, string | undefined, string[]?]> = [
   ['[::1]:9876', undefined],
   ['host.docker.internal:9876', undefined],
   ['host.containers.internal:9876', undefined],
-  ['local-transcribe:8080', undefined],
+  ['local-transcribe:9876', undefined],
   ['192.168.1.20:9876', undefined],
   ['localhost:9876', 'http://127.0.0.1:3000'],
   ['localhost:9876', 'http://localhost:9876'],
