@@ -1,3 +1,4 @@
+import { KEY_FORM } from './key.js';
 import { LANGUAGES } from './languages.js';
 
 export const UI_HTML = `<!DOCTYPE html>
@@ -388,7 +389,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 #numSpeakersRow { margin-top: 12px; }
 </style>
 </head>
-<body>
+<body>${KEY_FORM}
 <div class="wrap">
   <header>
     <h1>Transcription Tester</h1>

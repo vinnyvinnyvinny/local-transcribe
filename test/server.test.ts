@@ -50,6 +50,35 @@ test('/health does not expose the HuggingFace token', async () => {
   assert.equal(JSON.parse(text).model_ready, false); // nothing is downloaded here
 });
 
+test('with an API key, only the page and /health are open, and neither shows it', async () => {
+  const path = join(home, '.transcribe', 'config.json');
+  const saved = readFileSync(path);
+  process.env['API_KEY'] = 'secret-key';
+  try {
+    const get = (address: string, authorization?: string) => fetch(url + address, { headers: authorization ? { authorization } : {} });
+    for (const address of ['/', '/health']) {
+      const res = await get(address);
+      assert.equal(res.status, 200);
+      assert.ok(!(await res.text()).includes('secret-key'));
+    }
+    for (const address of ['/models', '/status', '/v1/models', '/nothing-here']) assert.equal((await get(address)).status, 401);
+    assert.equal((await get('/models', 'Bearer wrong')).status, 401);
+    assert.equal((await get('/models', 'Bearer secret-key')).status, 200);
+    assert.equal((await (await get('/v1/models')).json()).error.code, 'invalid_api_key');
+    assert.equal((await upload(10)).status, 401);
+
+    // The config file can't set the key or take it away, even when it is broken.
+    for (const text of ['{ broken', JSON.stringify({ api_key: null })]) {
+      writeFileSync(path, text);
+      assert.equal((await get('/models')).status, 401);
+    }
+  } finally {
+    delete process.env['API_KEY'];
+    writeFileSync(path, saved);
+  }
+  assert.equal((await fetch(`${url}/models`)).status, 200);
+});
+
 test('/health still answers when the config file names an unknown model', async () => {
   const path = join(home, '.transcribe', 'config.json');
   const saved = readFileSync(path);
@@ -115,8 +144,9 @@ test('a failed download is reported by GET /models', async () => {
 
 test('the web page script is valid JavaScript', async () => {
   const html = await (await fetch(url)).text();
-  const script = html.match(/<script>([\s\S]*)<\/script>/)![1];
-  assert.doesNotThrow(() => new Function(script)); // parses without running
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.equal(scripts.length, 2); // asking for the key, then the page itself
+  for (const [, script] of scripts) assert.doesNotThrow(() => new Function(script)); // parses without running
 });
 
 test('bad requests are answered with 400 and a code, not a server error', async () => {
