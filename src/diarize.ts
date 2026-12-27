@@ -26,12 +26,32 @@ function overlap(
   return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart));
 }
 
+/** Seconds from a moment to the nearest part of an interval, or 0 inside it. */
+function distance(time: number, { start, end }: SpeakerInterval): number {
+  return Math.max(0, start - time, time - end);
+}
+
+/** Who said a word: the speaker it overlaps most or, if it falls in a silence, the one nearest its start. */
+function speakerOf(word: WordTimestamp, segments: SpeakerInterval[]): string {
+  let best = segments[0];
+  let bestOverlap = 0;
+  let nearest = segments[0];
+  for (const segment of segments) {
+    const shared = overlap(word.start, word.end, segment.start, segment.end);
+    if (shared > bestOverlap) {
+      best = segment;
+      bestOverlap = shared;
+    }
+    // A word's start is timed better than its end, which can stretch into the silence after it.
+    if (distance(word.start, segment) < distance(word.start, nearest)) nearest = segment;
+  }
+  return (bestOverlap > 0 ? best : nearest).speaker;
+}
+
 /**
- * Assign each Whisper word to the speaker segment with maximum time overlap.
- * Words with no overlapping speaker segment are assigned to the nearest speaker
- * (by midpoint proximity) to avoid dropping content.
+ * Label each word with its speaker, and group the words into turns.
  *
- * @param words         Word-level timestamps from Whisper.
+ * @param words         Words with their times.
  * @param segments      Speaker segments from pyannote.
  * @param includeWords  Include per-word timing in each returned segment's `words` array.
  * @returns             Speaker-labelled turns with transcript text.
@@ -45,47 +65,7 @@ export function alignWordsToDiarisation(
     return [];
   }
 
-  // Assign each word to a speaker.
-  const wordSpeakers: string[] = words.map((word) => {
-    const wordMid = (word.start + word.end) / 2;
-
-    let bestSpeaker: string | null = null;
-    let bestOverlap = -1;
-    let bestDist = Infinity;
-
-    for (const seg of segments) {
-      const ov = overlap(word.start, word.end, seg.start, seg.end);
-      if (ov > bestOverlap) {
-        bestOverlap = ov;
-        bestSpeaker = seg.speaker;
-      }
-      // Track nearest segment by midpoint for fallback (words outside all segments).
-      const segMid = (seg.start + seg.end) / 2;
-      const dist = Math.abs(wordMid - segMid);
-      if (ov === 0 && dist < bestDist) {
-        bestDist = dist;
-        if (bestSpeaker === null) {
-          bestSpeaker = seg.speaker;
-        }
-      }
-    }
-
-    // If bestOverlap is still 0 (no overlap found), pick nearest by midpoint.
-    if (bestOverlap === 0) {
-      let nearest: string = segments[0].speaker;
-      let nearestDist = Infinity;
-      for (const seg of segments) {
-        const dist = Math.abs(wordMid - (seg.start + seg.end) / 2);
-        if (dist < nearestDist) {
-          nearestDist = dist;
-          nearest = seg.speaker;
-        }
-      }
-      return nearest;
-    }
-
-    return bestSpeaker ?? segments[0].speaker;
-  });
+  const wordSpeakers = words.map(word => speakerOf(word, segments));
 
   // Group consecutive words with the same speaker into turns.
   const turns: DiarisedSegment[] = [];
