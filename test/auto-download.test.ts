@@ -1,6 +1,10 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { downloadUntilReady } from '../src/auto-download.js';
+
+// The wait between tries does not keep Node running. In the service, the web server does; here, this timer does.
+const keepRunning = setInterval(() => {}, 1000);
+after(() => clearInterval(keepRunning));
 
 test('tries again until the model is there, then stops', async () => {
   let attempts = 0;
