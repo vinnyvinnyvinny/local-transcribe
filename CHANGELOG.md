@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Speaker labels: the last word of a turn went to the next speaker too often.** A word timed in the silence between two speakers now goes to the one nearest its start.
+
+---
+
 ## [2.3.0] — 2026-12-27
 
 ### Added
