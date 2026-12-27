@@ -294,7 +294,7 @@ program
     };
 
     // Step 3: Download pyannote model weights.
-    console.log('Downloading pyannote/speaker-diarization-3.1 model weights (this may take a few minutes)…');
+    console.log('Downloading pyannote/speaker-diarization-3.1 model weights (about 32 MB)…');
     const downloadResult = spawnSync(
       'python3',
       [

@@ -240,7 +240,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
       model_ready: !!defaultModel && isModelDownloaded(defaultModel, config.cache_dir),
       config: publicConfig,
       diarization: {
-        available: scStatus === 'ready',
+        available: scStatus === 'ready' || scStatus === 'stopped',
         status: scStatus,
         sidecar_pid: sc.getSidecarPid(),
       },

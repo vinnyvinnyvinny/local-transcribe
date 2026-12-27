@@ -705,6 +705,9 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
       if (dzStatus === 'ready') {
         diarizeDot.className = 'dot ok';
         diarizeStateTxt.textContent = 'Diarisation ready';
+      } else if (dzStatus === 'stopped') {
+        diarizeDot.className = 'dot ok';
+        diarizeStateTxt.textContent = 'Diarisation set up \\u2014 starts when needed';
       } else if (dzStatus === 'starting') {
         diarizeDot.className = 'dot';
         diarizeStateTxt.textContent = 'Diarisation starting\\u2026';
