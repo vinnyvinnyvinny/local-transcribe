@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [3.0.0] — 2026-12-27
 
 See [Updating from 2.x](README.md#from-2x): the port inside Docker has changed.
 
