@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Apps written for OpenAI's transcription API can use this service**, through `POST /v1/audio/transcriptions` and `GET /v1/models`. It can also answer with SRT or VTT subtitles. See [Apps written for OpenAI](README.md#apps-written-for-openai).
+- **`AUTO_DOWNLOAD=true`** downloads the default model at startup, instead of on first use. If that fails, it is tried again, less and less often. With Docker, download the new `docker-compose.yml` to use it.
+- **`model_ready` in `GET /health`** says whether the default model is downloaded.
+
+---
+
 ## [2.2.0] — 2026-12-26
 
 ### Changed

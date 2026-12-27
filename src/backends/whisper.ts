@@ -2,6 +2,7 @@ import type { ProgressEvent, SpeechEngine, TranscribeOptions, TranscriptResult, 
 import { decodeAudio, loudness, SAMPLE_RATE } from '../audio.js';
 import { LANGUAGES } from '../languages.js';
 import { isModelDownloaded, modelByName, type KnownModel } from '../models.js';
+import { toPhrases } from '../phrases.js';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Pipeline = any;
@@ -134,7 +135,7 @@ export class WhisperEngine implements SpeechEngine {
     pcm: Float32Array,
     modelName: string,
     language: string,
-    { wordTimestamps, onProgress }: TranscribeOptions,
+    { wordTimestamps, phrases, onProgress }: TranscribeOptions,
   ): Promise<TranscriptResult> {
     const duration = pcm.length / SAMPLE_RATE;
     const { tokenizer, model } = this.pipeline;
@@ -186,18 +187,26 @@ export class WhisperEngine implements SpeechEngine {
         if (from < keepUntil - 0.01) heard.push({ word: text, start: start + from, end: start + Math.min(to ?? length, length) });
       }
       start += advance;
+      const settled = heard.map(w => w.word).join('');
+      if (settled) onProgress?.({ status: 'settled', text: settled });
     }
 
     const result = { duration_ms: Math.round(duration * 1000), model_used: modelName, language };
     if (!wordTimestamps) {
-      return { transcript: collapseTranscriptLoops(heard.map(w => w.word).join('').trim()), ...result };
+      return {
+        transcript: collapseTranscriptLoops(heard.map(w => w.word).join('').trim()),
+        ...result,
+        ...(phrases && {
+          phrases: heard.map(({ word, start, end }) => ({ text: collapseTranscriptLoops(word.trim()), start, end })).filter(p => p.text),
+        }),
+      };
     }
 
     // Bug #551 guard: all timestamps equal is the known broken-output signature.
     if (heard.length > 1 && heard.every(w => w.start === heard[0]!.start)) {
       throw new Error(`${ERR_BUG551} All word timestamps are equal — broken output. Try again or use chunk-level timestamps.`);
     }
-    return { ...finaliseWords(heard), ...result };
+    return { ...finaliseWords(heard), ...result, ...(phrases && { phrases: toPhrases(collapseWordLoops(heard)) }) };
   }
 
   /** The language spoken at the start, moving on if the first 30 seconds are unclear (silence, music). */

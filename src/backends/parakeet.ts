@@ -6,6 +6,7 @@ import { pipeline as pipe } from 'stream/promises';
 import * as ort from 'onnxruntime-node';
 import { decodeAudio, loudness, SAMPLE_RATE } from '../audio.js';
 import { modelByName, type KnownModel } from '../models.js';
+import { toPhrases } from '../phrases.js';
 import type { ProgressEvent, SpeechEngine, TranscribeOptions, TranscriptResult, WordTimestamp } from './types.js';
 
 // The exact files this code was tested with: the author replaces them from time to time.
@@ -132,19 +133,23 @@ export class ParakeetEngine implements SpeechEngine {
     const textOf = (words: WordTimestamp[]) => words.map(w => w.word).join('').trim();
 
     const heard = await hearInWindows(hear, 0, duration, words => {
-      if (words.length) onProgress?.({ status: 'transcribing', partial: textOf(words) });
+      if (!words.length) return;
+      onProgress?.({ status: 'transcribing', partial: textOf(words) });
+      onProgress?.({ status: 'settled', text: textOf(words) });
     });
     const usual = loudness(pcm);
-    const words = await hearAgain(heard, duration, hear, (from, to) =>
+    const complete = await hearAgain(heard, duration, hear, (from, to) =>
       loudness(pcm.subarray(Math.floor(from * SAMPLE_RATE), Math.ceil(to * SAMPLE_RATE))) > usual * GAP_LOUDNESS);
 
     const round = (seconds: number) => Math.round(seconds * 100) / 100;
+    const words = complete.map(w => ({ ...w, start: round(w.start), end: round(w.end) }));
     return {
       transcript: textOf(words),
       duration_ms: Math.round(duration * 1000),
       model_used: model.name,
       language: options.language ?? 'auto', // it recognises the language, but doesn't say which it was
-      ...(options.wordTimestamps && { words: words.map(w => ({ ...w, start: round(w.start), end: round(w.end) })) }),
+      ...(options.wordTimestamps && { words }),
+      ...(options.phrases && { phrases: toPhrases(words) }),
     };
   }
 

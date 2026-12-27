@@ -107,7 +107,7 @@ test('words with no duration stay in the transcript but not in the timed list', 
 test('the language and time markers are asked for, and markers are kept out of the live text', async () => {
   const partials: unknown[] = [];
   const { run, asked } = engineHearing([{ text: 'a', start: 0, end: 1 }, { text: 'b', start: 1, end: 2 }], 3);
-  const { language } = await run({ onProgress: (event: { partial?: string }) => partials.push(event.partial) });
+  const { language } = await run({ onProgress: (event: { partial?: string }) => { if (event.partial) partials.push(event.partial); } });
   assert.equal(language, 'en');
   assert.equal(asked[0]!['language'], 'en');
   assert.equal(asked[0]!['return_timestamps'], true);
@@ -145,4 +145,17 @@ test('a download that cannot be saved fails instead of appearing to finish', asy
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('phrases keep Whisper\'s own times, and settled text is never taken back', async () => {
+  const spoken = phrasesOf(70, 7);
+  const settled: string[] = [];
+  const { transcript, phrases } = await engineHearing(spoken, 70).run({
+    phrases: true,
+    onProgress: (event: { status: string; text?: string }) => { if (event.status === 'settled') settled.push(event.text!); },
+  });
+  assert.deepEqual(phrases.map((p: Phrase) => p.text), spoken.map(p => p.text));
+  assert.ok(phrases.every((p: Phrase, i: number) => Math.abs(p.start - spoken[i]!.start) < 0.05));
+  assert.ok(settled.length > 1);
+  settled.forEach((text, i) => assert.ok((settled[i + 1] ?? ` ${transcript}`).startsWith(text)));
 });

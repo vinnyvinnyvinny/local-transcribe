@@ -16,6 +16,8 @@ export interface ServiceConfig {
    * -1   — persistent: never auto-dispose; requires explicit POST /models/unload
    */
   model_ttl: number;
+  /** Whether to download the default model at startup, if it isn't there. */
+  auto_download: boolean;
   /** HuggingFace token for pyannote model download. */
   hf_token?: string;
   /** Port the pyannote sidecar listens on (default: 9001). */
@@ -47,6 +49,7 @@ function fromEnvironment(): Partial<ServiceConfig> {
     cache_dir: process.env['WHISPER_CACHE_DIR'] || undefined,
     language: read('WHISPER_LANGUAGE', languageCode, 'a language code such as en, or auto'),
     model_ttl: read('MODEL_TTL', t => wholeNumber(t, -1), 'a number of seconds, or -1 to never unload'),
+    auto_download: read('AUTO_DOWNLOAD', t => ({ true: true, false: false })[t], 'true or false'),
     hf_token: process.env['HF_TOKEN'] || undefined,
     sidecar_port: read('SIDECAR_PORT', port, 'a port number'),
     allowed_hosts: process.env['ALLOWED_HOSTS']?.split(',').map(h => h.trim()).filter(Boolean),
@@ -63,6 +66,7 @@ const DEFAULT_CONFIG: ServiceConfig = {
   // as "en_GB:en", so it only counts when it is a plain language code and nothing else sets one.
   language: languageCode(process.env['LANGUAGE'] ?? '') ?? 'auto',
   model_ttl: 0,
+  auto_download: false,
   allowed_hosts: [],
 };
 

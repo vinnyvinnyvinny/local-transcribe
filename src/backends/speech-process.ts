@@ -5,7 +5,7 @@ import { tmpdir } from 'os';
 import { extname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { terminate } from '../sidecar/process.js';
-import type { ProgressEvent, TranscribeOptions, TranscriptResult } from './types.js';
+import type { ProgressEvent, SettledEvent, TranscribeOptions, TranscriptResult } from './types.js';
 import type { WorkerReply, WorkerRequest } from './speech-worker.js';
 
 // .ts when run through tsx, .js once built.
@@ -19,7 +19,7 @@ function forkWorker(): ChildProcess {
 function run(
   child: ChildProcess,
   request: WorkerRequest,
-  onProgress?: (event: ProgressEvent) => void,
+  onProgress?: (event: ProgressEvent | SettledEvent) => void,
 ): Promise<TranscriptResult | undefined> {
   return new Promise((resolve, reject) => {
     const settle = (finish: () => void) => {
