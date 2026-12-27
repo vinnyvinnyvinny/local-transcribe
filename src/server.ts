@@ -3,6 +3,7 @@ import multipart from '@fastify/multipart';
 import { Mutex } from 'async-mutex';
 import { loadConfig, wholeNumber, type ServiceConfig } from './config.js';
 import { RequestError } from './errors.js';
+import { keyRefusal } from './key.js';
 import { languageCode } from './languages.js';
 import { KNOWN_MODELS, modelByName, isModelDownloaded, type KnownModel } from './models.js';
 import { OpenAiStream, fromOpenAi, openAiModels, toOpenAi, toOpenAiError } from './openai.js';
@@ -197,9 +198,14 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
   server.register(multipart, { limits: { fileSize: maxUploadBytes } });
 
   server.addHook('onRequest', async (request, reply) => {
-    const { allowed_hosts } = await loadConfig();
+    const { allowed_hosts, api_key } = await loadConfig();
     const refusal = refusalReason(request.headers.host, request.headers.origin, allowed_hosts);
     if (refusal) throw new RequestError(403, 'forbidden', refusal);
+    const needsKey = keyRefusal(api_key, request.routeOptions.url, request.headers.authorization);
+    if (needsKey) {
+      reply.header('www-authenticate', 'Bearer');
+      throw new RequestError(401, 'invalid_api_key', needsKey);
+    }
   });
 
   const isOpenAi = (request: FastifyRequest) => request.url.startsWith('/v1/');
@@ -227,8 +233,8 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
 
   server.get('/health', async () => {
     const config = await loadConfig();
-    // This endpoint is unauthenticated — never return the HuggingFace token.
-    const { hf_token: _hfToken, ...publicConfig } = config;
+    // This endpoint is unauthenticated — never return the HuggingFace token or the API key.
+    const { hf_token: _hfToken, api_key: _apiKey, ...publicConfig } = config;
     const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
     const scStatus = sc.getStatus();
     const defaultModel = modelByName(config.default_model); // the config file may have a wrong name

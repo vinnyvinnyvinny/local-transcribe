@@ -22,6 +22,13 @@ function readPid(): number | null {
   }
 }
 
+/** The headers that let the service know this is allowed, if it needs an API key. */
+async function withKey(): Promise<Record<string, string>> {
+  const { loadConfig } = await import('./config.js');
+  const { api_key } = await loadConfig();
+  return api_key ? { authorization: `Bearer ${api_key}` } : {};
+}
+
 /** Where the service is listening: the port it was started on, or the configured one if not known. */
 async function serviceUrl(): Promise<string> {
   const pid = readPid();
@@ -184,7 +191,7 @@ program
   .action(async () => {
     const url = `${await serviceUrl()}/models/unload`;
     try {
-      const res = await fetch(url, { method: 'POST' });
+      const res = await fetch(url, { method: 'POST', headers: await withKey() });
       const data = await res.json() as Record<string, unknown>;
       if (data.status === 'unloaded') {
         console.log(`Unloaded model: ${data.model}`);
@@ -206,7 +213,7 @@ program
   .action(async () => {
     const { loadConfig } = await import('./config.js');
     const config = await loadConfig();
-    console.log(JSON.stringify({ ...config, hf_token: config.hf_token ? '(set)' : undefined }, null, 2));
+    console.log(JSON.stringify({ ...config, hf_token: config.hf_token ? '(set)' : undefined, api_key: config.api_key ? '(set)' : undefined }, null, 2));
   });
 
 program
@@ -234,7 +241,7 @@ program
 
     let res: Response;
     try {
-      res = await fetch(url.toString(), { method: 'POST', body: form });
+      res = await fetch(url.toString(), { method: 'POST', body: form, headers: await withKey() });
     } catch {
       console.error(`Could not reach service at ${service}. Is it running? Use: transcribe start`);
       process.exit(1);

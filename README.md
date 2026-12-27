@@ -7,8 +7,8 @@ Local speech-to-text service powered by Whisper and Parakeet. HTTP API, browser 
 **1. Download the compose file and create your config:**
 
 ```bash
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.0.0/docker-compose.yml
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.0.0/.env.example
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.1.0/docker-compose.yml
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.1.0/.env.example
 cp .env.example .env
 ```
 
@@ -55,7 +55,7 @@ docker compose down
 ## Quick start (single docker run)
 
 ```bash
-docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:3.0.0
+docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:3.1.0
 ```
 
 Open http://localhost:9876 — drag and drop an audio file to transcribe.
@@ -194,7 +194,7 @@ Apps that use OpenAI's transcription API can use this service instead. In the ap
 | Setting | Value |
 |---|---|
 | Base URL | `http://localhost:9876/v1`, or the address in [Network access](#network-access) if the app runs in a container |
-| API key | Anything. It is ignored |
+| API key | Anything, unless you [set one](#api-key) |
 | Model | `whisper-1` for the default model, or any name from [Models](#models) |
 
 ```python
@@ -240,6 +240,7 @@ Errors are JSON with an `error` message and usually a `code`. With `?stream=true
 | Status | `code` | Meaning |
 |---|---|---|
 | 400 | `no_file`, `invalid_audio`, `invalid_parameter`, `model_too_small`, `unsupported_language` | Something is wrong with the request |
+| 401 | `invalid_api_key` | An [API key](#api-key) is set, and the request didn't send it |
 | 403 | `forbidden` | The request came from another website or an unknown host name — see [Network access](#network-access) |
 | 413 | `file_too_large` | The file is over 500 MB |
 | 500 | | Transcription failed; `detail` says why |
@@ -305,9 +306,10 @@ Set via environment variables — add them to your `.env` file (Docker Compose) 
 | `BIND_ADDRESS` | `127.0.0.1` | Address Docker Compose publishes on — see [Network access](#network-access) |
 | `HOST` | `127.0.0.1` | Address to listen on without Docker |
 | `ALLOWED_HOSTS` | — | Extra host names to accept, comma-separated |
+| `API_KEY` | — | A key that every request must send. See [API key](#api-key) |
 | `WHISPER_CACHE_DIR` | `~/.transcribe/models` | Where speech models are stored without Docker. With Docker they are in the `transcribe-models` volume |
 
-All settings can also be set in `~/.transcribe/config.json` (npm installs) — environment variables take precedence. An invalid environment variable stops the service from starting, with a message saying which one.
+All settings except `API_KEY` can also be set in `~/.transcribe/config.json` (npm installs) — environment variables take precedence. An invalid environment variable stops the service from starting, with a message saying which one.
 
 ## Privacy
 
@@ -330,7 +332,29 @@ Docker Compose limits the container to 6 GB. Set `MEMORY_LIMIT=14g` for `whisper
 
 ## Network access
 
-There is no login. By default only this machine can connect, and web pages on other sites are refused.
+By default only this machine can connect, no key is needed, and web pages on other sites are refused.
+
+### API key
+
+To let in only apps that know a key, make one:
+
+```bash
+openssl rand -hex 32
+```
+
+Put it in `.env` as `API_KEY=...` and run `docker compose up -d`. Then send it with every request:
+
+```bash
+curl http://localhost:9876/models -H "Authorization: Bearer YOUR_KEY"
+```
+
+Apps written for OpenAI send it this way already: put it in their API key setting. The browser page asks for it, and forgets it when you close the tab. To check that it is on, the same command without the header should answer `401`.
+
+- `GET /health` and the page itself stay open, so that Docker and apps can see the service is running. Neither shows your data or the key.
+- There is one key for everything: whoever has it can do anything the service can.
+- **The key isn't encrypted on its way,** and nor is anything else. Beyond this computer, use a network you trust, or put a proxy with HTTPS in front.
+
+The `transcribe` command reads the same setting. It can't be set in `config.json`.
 
 ### From another container
 
@@ -425,7 +449,7 @@ The response includes diarisation status, and `model_ready`, which says whether 
 ```json
 {
   "status": "ok",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "model_ready": true,
   "diarization": {
     "available": true,
