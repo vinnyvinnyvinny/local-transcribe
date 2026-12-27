@@ -36,13 +36,13 @@ Open http://localhost:9876 — drag and drop an audio file to transcribe.
 
 **4. (Optional) Download the diarisation model:**
 
-If you added a HuggingFace token in step 2, run this once to download the pyannote model (~1 GB):
+If you added a HuggingFace token in step 2, run this once to download the pyannote model (about 32 MB):
 
 ```bash
 docker compose exec transcribe node dist/cli.js diarize-setup
 ```
 
-This takes a few minutes on first run. After it completes, the Speaker toggle in the browser UI will work.
+This usually takes under a minute. After it completes, the Speaker toggle in the browser UI will work.
 
 **Stop the service:**
 
@@ -259,7 +259,7 @@ Diarisation identifies who said what. It requires a free HuggingFace account.
    - https://huggingface.co/pyannote/speaker-diarization-3.1
    - https://huggingface.co/pyannote/segmentation-3.0
 2. **Get a token** at https://huggingface.co/settings/tokens
-3. **Run setup** (~1 GB download, a few minutes):
+3. **Run setup** (about 32 MB, usually under a minute):
 
 For Docker Compose:
 ```bash
@@ -428,6 +428,8 @@ The response includes diarisation status, and `model_ready`, which says whether 
   }
 }
 ```
+
+Diarisation starts with the first request that needs it. Until then, `status` is `stopped` if it is set up, or `not_setup` if it isn't. `available` is `true` for both `ready` and `stopped`.
 
 ## npm / non-Docker usage
 

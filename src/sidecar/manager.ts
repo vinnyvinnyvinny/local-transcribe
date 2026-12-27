@@ -1,8 +1,11 @@
+import { existsSync, readdirSync } from 'fs';
+import { homedir } from 'os';
 import { join } from 'path';
 import { PythonSidecar } from './process.js';
 
 export type DiarisationStatus =
   | 'ready'
+  | 'stopped' // set up, and starts with the next request that needs it
   | 'not_setup'
   | 'python_missing'
   | 'token_missing'
@@ -20,6 +23,26 @@ export interface DiarizeResponse {
   speakers_detected: number;
 }
 
+/** What setup downloads. */
+const MODEL_FILES = [
+  ['speaker-diarization-3.1', 'config.yaml'],
+  ['segmentation-3.0', 'pytorch_model.bin'],
+  ['wespeaker-voxceleb-resnet34-LM', 'pytorch_model.bin'],
+] as const;
+
+/** Whether the speaker model is downloaded, looking where pyannote.audio keeps it. */
+function isModelDownloaded(): boolean {
+  const cache = process.env['PYANNOTE_CACHE'] ?? join(homedir(), '.cache', 'torch', 'pyannote');
+  return MODEL_FILES.every(([model, file]) => {
+    const snapshots = join(cache, `models--pyannote--${model}`, 'snapshots');
+    try {
+      return readdirSync(snapshots).some(snapshot => existsSync(join(snapshots, snapshot, file)));
+    } catch {
+      return false; // no such folder
+    }
+  });
+}
+
 const DIARIZE_TIMEOUT_MS = 3_600_000; // 60 minutes
 
 export class PyannoteSidecar extends PythonSidecar {
@@ -32,7 +55,12 @@ export class PyannoteSidecar extends PythonSidecar {
 
   getStatus(): DiarisationStatus {
     if (this.state === 'error' && this.setupProblem) return this.setupProblem;
-    return this.state === 'stopped' ? 'not_setup' : this.state;
+    if (this.state === 'stopped' && !(this.token() && isModelDownloaded())) return 'not_setup';
+    return this.state;
+  }
+
+  private token(): string | undefined {
+    return this.hfToken ?? process.env['HF_TOKEN'];
   }
 
   protected override onPythonMissing(): void {
@@ -40,7 +68,7 @@ export class PyannoteSidecar extends PythonSidecar {
   }
 
   protected override launchOptions() {
-    const token = this.hfToken ?? process.env['HF_TOKEN'];
+    const token = this.token();
     if (!token) {
       this.setupProblem = 'token_missing';
       throw new Error('HuggingFace token is missing');

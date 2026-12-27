@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **`GET /health` and the browser page said diarisation was not set up until it was first used.** If it is set up but not running, `status` is now `stopped`, and `available` is `true`.
+- The README said setting up diarisation downloads about 1 GB. It is about 32 MB.
+
+---
+
 ## [2.3.1] — 2026-12-27
 
 ### Fixed
