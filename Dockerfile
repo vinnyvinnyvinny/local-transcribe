@@ -53,14 +53,14 @@ ENV PYANNOTE_CACHE_DIR=/data/pyannote-models
 # and lost whenever the container is replaced.
 ENV PYANNOTE_CACHE=/data/pyannote-models
 ENV DOCKER_ENV=1
-ENV PORT=8080
+ENV PORT=9876
 
 # Run as the unprivileged "node" user (uid 1000).
 RUN mkdir -p /data/whisper-models /data/pyannote-models && chown -R node:node /data
 USER node
 
 VOLUME ["/data"]
-EXPOSE 8080
+EXPOSE 9876
 
 # Whisper runs in its own process, so /health answers during long jobs. The timeout allows for a busy CPU.
 HEALTHCHECK --interval=30s --timeout=20s --start-period=30s --retries=3 \

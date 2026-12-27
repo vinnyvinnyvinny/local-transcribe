@@ -5,4 +5,4 @@
 services:
   transcribe:
     ports:
-      - "${DOCKER_BRIDGE_IP:-172.17.0.1}:${PORT:-9876}:8080"
+      - "${DOCKER_BRIDGE_IP:-172.17.0.1}:${PORT:-9876}:9876"

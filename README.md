@@ -55,14 +55,12 @@ docker compose down
 ## Quick start (single docker run)
 
 ```bash
-docker run -d --name transcribe -p 127.0.0.1:8080:8080 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:2.3.2
+docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:2.3.2
 ```
 
-Open http://localhost:8080 — drag and drop an audio file to transcribe.
+Open http://localhost:9876 — drag and drop an audio file to transcribe.
 
 ## Transcription API
-
-> **Port:** Docker Compose uses `9876`. Single `docker run` uses `8080`. npm install uses `9876`.
 
 POST /transcribe with a multipart audio file:
 
@@ -85,8 +83,6 @@ Response:
 | ?num_speakers=2 | integer | Speaker count hint (improves accuracy) |
 
 ## Examples
-
-> All examples use port `9876` (Docker Compose default). Replace with `8080` for a single `docker run`.
 
 **Basic transcription**
 ```bash
@@ -305,7 +301,7 @@ Set via environment variables — add them to your `.env` file (Docker Compose) 
 | `MODEL_TTL` | `0` | Seconds to keep model in memory after a request. `0` = unload immediately, `-1` = never unload |
 | `MEMORY_LIMIT` | `6g` | Most memory the container may use (Docker Compose) — see [Memory](#memory) |
 | `HF_TOKEN` | — | HuggingFace token — required for speaker diarisation |
-| `PORT` | `9876` | Port to reach the service on (the host port with Docker Compose; the image itself listens on `8080`) |
+| `PORT` | `9876` | Port to reach the service on (the host port with Docker Compose; the container always uses `9876`) |
 | `BIND_ADDRESS` | `127.0.0.1` | Address Docker Compose publishes on — see [Network access](#network-access) |
 | `HOST` | `127.0.0.1` | Address to listen on without Docker |
 | `ALLOWED_HOSTS` | — | Extra host names to accept, comma-separated |
@@ -342,7 +338,7 @@ There is no login. By default only this machine can connect, and web pages on ot
 |---|---|---|
 | Docker Desktop | Nothing | `http://host.docker.internal:9876` |
 | Docker Engine on Linux | Uncomment `COMPOSE_FILE` in `.env` | `http://host.docker.internal:9876` |
-| Any | Attach the calling container to the `local-transcribe` network | `http://local-transcribe:8080` |
+| Any | Attach the calling container to the `local-transcribe` network | `http://local-transcribe:9876` |
 
 On Docker Engine, download `docker-compose.linux.yml` next to `docker-compose.yml`. The calling container also needs `--add-host host.docker.internal:host-gateway` (`extra_hosts` in Compose). If your bridge address isn't `172.17.0.1`, set `DOCKER_BRIDGE_IP` to the result of:
 
@@ -365,6 +361,16 @@ docker compose up -d
 ```
 
 To go back, restore the previous version number and run the same command.
+
+### From 2.x
+
+Inside Docker, the service now listens on port 9876 instead of 8080:
+
+- **With Docker Compose:** download the new `docker-compose.yml`, rather than only changing the version in yours. The address on your computer stays the same.
+- **With `docker run`:** use `-p 127.0.0.1:9876:9876`, or `-p 127.0.0.1:8080:9876` to keep the old address.
+- **From another container:** change `http://local-transcribe:8080` to `http://local-transcribe:9876`.
+
+To keep the old port inside Docker, set `PORT=8080` in the container's environment.
 
 ### From 2.0
 

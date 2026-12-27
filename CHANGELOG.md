@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+See [Updating from 2.x](README.md#from-2x): the port inside Docker has changed.
+
+### Changed
+
+- **The Docker image listens on port 9876 instead of 8080**, the same port as everywhere else. Other containers now use `http://local-transcribe:9876`.
+
+---
+
 ## [2.3.2] — 2026-12-27
 
 ### Fixed
