@@ -7,8 +7,8 @@ Local speech-to-text service powered by Whisper and Parakeet. HTTP API, browser 
 **1. Download the compose file and create your config:**
 
 ```bash
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v2.3.1/docker-compose.yml
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v2.3.1/.env.example
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v2.3.2/docker-compose.yml
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v2.3.2/.env.example
 cp .env.example .env
 ```
 
@@ -55,7 +55,7 @@ docker compose down
 ## Quick start (single docker run)
 
 ```bash
-docker run -d --name transcribe -p 127.0.0.1:8080:8080 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:2.3.1
+docker run -d --name transcribe -p 127.0.0.1:8080:8080 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:2.3.2
 ```
 
 Open http://localhost:8080 — drag and drop an audio file to transcribe.
@@ -419,7 +419,7 @@ The response includes diarisation status, and `model_ready`, which says whether 
 ```json
 {
   "status": "ok",
-  "version": "2.3.1",
+  "version": "2.3.2",
   "model_ready": true,
   "diarization": {
     "available": true,
