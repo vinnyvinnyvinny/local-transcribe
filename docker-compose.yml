@@ -17,6 +17,7 @@ services:
       - WHISPER_MODEL=${WHISPER_MODEL:-parakeet-v3}
       - WHISPER_LANGUAGE=${WHISPER_LANGUAGE:-auto}
       - MODEL_TTL=${MODEL_TTL:-0}
+      - AUTO_DOWNLOAD=${AUTO_DOWNLOAD:-false}
       - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
     volumes:
       - transcribe-models:/data

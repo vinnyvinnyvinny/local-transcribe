@@ -2,14 +2,14 @@
 // up the HTTP server, and ending the process is what frees a model's memory.
 import { modelByName, type KnownModel } from '../models.js';
 import { createEngine, downloadModel } from './engines.js';
-import type { ProgressEvent, SpeechEngine, TranscribeOptions, TranscriptResult } from './types.js';
+import type { ProgressEvent, SettledEvent, SpeechEngine, TranscribeOptions, TranscriptResult } from './types.js';
 
 export type WorkerRequest =
   | { type: 'transcribe'; audioPath: string; options: TranscribeOptions & { model: string } }
   | { type: 'pull'; model: string; cacheDir: string };
 
 export type WorkerReply =
-  | { type: 'progress'; event: ProgressEvent }
+  | { type: 'progress'; event: ProgressEvent | SettledEvent }
   | { type: 'done'; result?: TranscriptResult }
   | { type: 'error'; message: string };
 

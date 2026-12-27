@@ -191,6 +191,52 @@ curl -X POST "http://localhost:9876/transcribe?model=whisper-large&language=en&d
 
 ---
 
+## Apps written for OpenAI
+
+Apps that use OpenAI's transcription API can use this service instead. In the app's settings, set:
+
+| Setting | Value |
+|---|---|
+| Base URL | `http://localhost:9876/v1`, or the address in [Network access](#network-access) if the app runs in a container |
+| API key | Anything. It is ignored |
+| Model | `whisper-1` for the default model, or any name from [Models](#models) |
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:9876/v1", api_key="unused")
+with open("meeting.mp3", "rb") as audio:
+    print(client.audio.transcriptions.create(model="whisper-1", file=audio).text)
+```
+
+Or, for subtitles:
+
+```bash
+curl http://localhost:9876/v1/audio/transcriptions \
+  -F file=@meeting.mp3 -F response_format=srt -o meeting.srt
+```
+
+`POST /v1/audio/transcriptions` takes these form fields:
+
+| Field | Notes |
+|---|---|
+| `file` | The recording, up to 500 MB |
+| `model` | A name from [Models](#models). `whisper-1`, and names starting with `gpt-`, mean the default model |
+| `language` | A code such as `en`. The default model, Parakeet, refuses languages it doesn't know |
+| `response_format` | `json` (default), `text`, `srt`, `vtt`, `verbose_json`, or `diarized_json` to label speakers, which [needs setup](#speaker-diarisation-setup-one-time) |
+| `timestamp_granularities[]` | `segment` (default), `word` or both. Only for `verbose_json` |
+| `stream` | `true` sends text as it is heard, in pieces of up to a minute of speech. Not for `srt`, `vtt` or `verbose_json` |
+| `known_speaker_names[]`, `known_speaker_references[]` | Refused |
+| Anything else, such as `prompt` and `temperature` | Ignored |
+
+- In `verbose_json`, `language` is `unknown` if Parakeet was used and you didn't name one. Each segment's `seek`, `tokens`, `temperature`, `avg_logprob`, `compression_ratio` and `no_speech_prob` are fixed values, there only because some apps expect them. Don't use them to judge quality.
+- When streaming, use the text in the final `transcript.text.done` event. It occasionally corrects what was sent before.
+- OpenAI's libraries give up after 10 minutes by default. Raise their `timeout` for long recordings.
+- Under `/v1`, errors have OpenAI's shape, with the message in `error.message`.
+- `GET /v1/models` lists the models in OpenAI's format. Translation (`/v1/audio/translations`) isn't available.
+
+---
+
 ## Errors
 
 Errors are JSON with an `error` message and usually a `code`. With `?stream=true`, errors found once work has started arrive as an event with `"status": "error"`.
@@ -255,6 +301,7 @@ Set via environment variables — add them to your `.env` file (Docker Compose) 
 |---|---|---|
 | `WHISPER_MODEL` | `parakeet-v3` | Default model — any name from [Models](#models) |
 | `WHISPER_LANGUAGE` | `auto` | Transcription language (ISO 639-1 code e.g. `en`, `fr`) or `auto` to detect |
+| `AUTO_DOWNLOAD` | `false` | `true` downloads the default model at startup, if it isn't there yet. Otherwise it is downloaded on first use, and that request waits for it |
 | `MODEL_TTL` | `0` | Seconds to keep model in memory after a request. `0` = unload immediately, `-1` = never unload |
 | `MEMORY_LIMIT` | `6g` | Most memory the container may use (Docker Compose) — see [Memory](#memory) |
 | `HF_TOKEN` | — | HuggingFace token — required for speaker diarisation |
@@ -368,11 +415,12 @@ docker volume rm transcribe-models  # also removes downloaded models
 curl http://localhost:9876/health
 ```
 
-Response includes diarisation status:
+The response includes diarisation status, and `model_ready`, which says whether the default model is downloaded:
 ```json
 {
   "status": "ok",
   "version": "2.2.0",
+  "model_ready": true,
   "diarization": {
     "available": true,
     "status": "ready",

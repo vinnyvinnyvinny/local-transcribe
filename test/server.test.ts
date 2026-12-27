@@ -1,6 +1,6 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -47,6 +47,20 @@ test('/health does not expose the HuggingFace token', async () => {
   const { config } = JSON.parse(text);
   assert.ok(!('hf_token' in config));
   assert.equal(config.model_ttl, 42); // the rest of the config is still reported
+  assert.equal(JSON.parse(text).model_ready, false); // nothing is downloaded here
+});
+
+test('/health still answers when the config file names an unknown model', async () => {
+  const path = join(home, '.transcribe', 'config.json');
+  const saved = readFileSync(path);
+  writeFileSync(path, JSON.stringify({ default_model: 'typo' }));
+  try {
+    const res = await fetch(`${url}/health`);
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).model_ready, false);
+  } finally {
+    writeFileSync(path, saved);
+  }
 });
 
 for (const query of ['', '?stream=true']) {

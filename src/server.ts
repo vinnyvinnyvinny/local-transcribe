@@ -1,12 +1,15 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyError, type FastifyReply, type FastifyRequest } from 'fastify';
 import multipart from '@fastify/multipart';
 import { Mutex } from 'async-mutex';
-import { loadConfig, wholeNumber } from './config.js';
+import { loadConfig, wholeNumber, type ServiceConfig } from './config.js';
+import { RequestError } from './errors.js';
 import { languageCode } from './languages.js';
-import { KNOWN_MODELS, modelByName, isModelDownloaded } from './models.js';
+import { KNOWN_MODELS, modelByName, isModelDownloaded, type KnownModel } from './models.js';
+import { OpenAiStream, fromOpenAi, openAiModels, toOpenAi, toOpenAiError } from './openai.js';
 import { refusalReason } from './access.js';
+import { downloadUntilReady } from './auto-download.js';
 import { SpeechProcess } from './backends/speech-process.js';
-import type { ProgressEvent } from './backends/types.js';
+import type { ProgressEvent, SettledEvent, TranscriptResult } from './backends/types.js';
 import { ERR_BAD_AUDIO } from './audio.js';
 import { ERR_BUG551, ERR_TINY_MODEL } from './backends/whisper.js';
 import { PyannoteSidecar } from './sidecar/manager.js';
@@ -45,7 +48,8 @@ const pulls = new Map<string, Promise<void>>();
 const pullErrors = new Map<string, string>();
 const pullLock = new Mutex(); // one download at a time
 
-function startPull(name: string, download: () => Promise<void>): void {
+/** The result settles once the download has finished or failed, and never rejects. */
+function startPull(name: string, download: () => Promise<void>): Promise<void> {
   pullErrors.delete(name);
   const done = pullLock
     .runExclusive(async () => {
@@ -59,6 +63,7 @@ function startPull(name: string, download: () => Promise<void>): void {
     })
     .finally(() => { pulls.delete(name); });
   pulls.set(name, done);
+  return done;
 }
 
 const KEEP_ALIVE_MS = 15_000;
@@ -73,6 +78,118 @@ function sseEvent(data: unknown): string {
   return `data: ${JSON.stringify(data)}\n\n`;
 }
 
+interface Job {
+  model: KnownModel;
+  /** A code, or auto. */
+  language: string;
+  modelTtl: number;
+  words: boolean;
+  phrases?: boolean;
+  diarize: boolean;
+  numSpeakers?: number;
+}
+
+/** Refuses what can't work before any time is spent on it. */
+function checkJob({ model, language, words, diarize }: Job, config: ServiceConfig): void {
+  if (language !== 'auto' && model.languages && !model.languages.includes(language)) {
+    throw new RequestError(400, 'unsupported_language',
+      `${model.name} does not support this language: ${language}. Set model to a Whisper model, such as whisper-medium, or use one of: ${model.languages.join(', ')}.`);
+  }
+  if ((words || diarize) && model.name === 'whisper-tiny') {
+    throw new RequestError(400, 'model_too_small', 'whisper-tiny does not support word-level timestamps. Use whisper-base or larger.');
+  }
+  if (diarize) {
+    const status = getSidecar(config.sidecar_port ?? 9001, config.hf_token).getStatus();
+    // Only refuse early for problems that starting the sidecar cannot fix.
+    if (status === 'python_missing' || status === 'token_missing') {
+      throw new RequestError(503, undefined, 'Diarisation is not set up. Run: transcribe diarize-setup', { diarization_status: status });
+    }
+  }
+}
+
+/** Waits for earlier jobs, then transcribes. */
+async function transcribeInTurn(
+  audio: Buffer,
+  { model, language, modelTtl, words, phrases, diarize, numSpeakers }: Job,
+  config: ServiceConfig,
+  { onProgress, onSettled }: { onProgress?: (event: ProgressEvent) => void; onSettled?: (text: string) => void },
+): Promise<TranscriptResult> {
+  waitingCount++;
+  const release = await mutex.acquire();
+  waitingCount--;
+
+  let jobDone!: () => void;
+  try {
+    await pulls.get(model.name);
+    activeJob = { model: model.name, done: new Promise(resolve => { jobDone = resolve; }) };
+
+    const sc = diarize ? getSidecar(config.sidecar_port ?? 9001, config.hf_token) : null;
+    if (sc) {
+      try {
+        await sc.ensureReady();
+      } catch (err) {
+        throw new RequestError(503, undefined, 'Diarisation could not start. If you have not set it up yet, run: transcribe diarize-setup', {
+          detail: err instanceof Error ? err.message : String(err),
+          diarization_status: sc.getStatus(),
+        });
+      }
+    }
+
+    const result = await speech.transcribe(audio, {
+      model: model.name,
+      language,
+      cacheDir: config.cache_dir,
+      modelTtl,
+      wordTimestamps: words || diarize,
+      ...(phrases && { phrases }),
+      onProgress: (event: ProgressEvent | SettledEvent) => {
+        if (event.status === 'settled') return onSettled?.(event.text);
+        serviceStatus = event;
+        onProgress?.(event);
+      },
+    });
+    if (!sc || !result.words?.length) return result;
+
+    const { segments, speakers_detected } = await sc.diarize(audio, numSpeakers);
+    return { ...result, segments: alignWordsToDiarisation(result.words, segments, words), speakers_detected };
+  } catch (err) {
+    if (err instanceof RequestError) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.startsWith(ERR_BAD_AUDIO)) {
+      throw new RequestError(400, 'invalid_audio', message.replace(ERR_BAD_AUDIO + ' ', ''));
+    }
+    console.error('[server] Transcription error:', err);
+
+    // Word timestamp specific errors — surfaced with distinct codes.
+    if (message.startsWith(ERR_TINY_MODEL)) throw new RequestError(400, 'model_too_small', message.replace(ERR_TINY_MODEL + ' ', ''));
+    if (message.startsWith(ERR_BUG551)) throw new RequestError(500, 'timestamp_error', message.replace(ERR_BUG551 + ' ', ''));
+    throw err;
+  } finally {
+    serviceStatus = { status: 'idle' };
+    activeJob = null;
+    jobDone?.();
+    release();
+  }
+}
+
+const isOffline = (message: string) => ['offline', 'ENOTFOUND', 'ECONNREFUSED'].some(sign => message.includes(sign));
+
+/** Starts a stream of events, before any waiting, so that the client knows at once that it is connected. */
+function startEvents(reply: FastifyReply): { send: (data: unknown) => void; end: () => void } {
+  reply.raw.setHeader('Content-Type', 'text/event-stream');
+  reply.raw.setHeader('Cache-Control', 'no-cache');
+  reply.raw.setHeader('Connection', 'keep-alive');
+  // Comments are ignored by SSE clients, but stop idle timeouts during long silent stretches.
+  const keepAlive = setInterval(() => reply.raw.write(': keep-alive\n\n'), KEEP_ALIVE_MS);
+  return {
+    send: data => { reply.raw.write(sseEvent(data)); },
+    end: () => {
+      clearInterval(keepAlive);
+      reply.raw.end();
+    },
+  };
+}
+
 const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
 
 export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadBytes?: number } = {}) {
@@ -82,8 +199,26 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
   server.addHook('onRequest', async (request, reply) => {
     const { allowed_hosts } = await loadConfig();
     const refusal = refusalReason(request.headers.host, request.headers.origin, allowed_hosts);
-    if (refusal) return reply.status(403).send({ error: refusal, code: 'forbidden' });
+    if (refusal) throw new RequestError(403, 'forbidden', refusal);
   });
+
+  const isOpenAi = (request: FastifyRequest) => request.url.startsWith('/v1/');
+
+  server.setErrorHandler((err: FastifyError | RequestError, request, reply) => {
+    if (err instanceof RequestError) {
+      const { status, code, message, details } = err;
+      return reply.status(status).send(isOpenAi(request) ? toOpenAiError(status, code, message) : { error: message, code, ...details });
+    }
+    if (!isOpenAi(request)) return reply.send(err); // Fastify's usual answer
+    if (err.statusCode && err.statusCode < 500) {
+      return reply.status(err.statusCode).send(toOpenAiError(err.statusCode, 'invalid_request', err.message));
+    }
+    console.error('[server]', err);
+    return reply.status(500).send(toOpenAiError(500, 'internal_error', err.message));
+  });
+
+  const tooLarge = () => new RequestError(413, 'file_too_large',
+    `Audio file is too large. The maximum is ${Math.floor(maxUploadBytes / (1024 * 1024))} MB.`);
 
   server.get('/', async (request, reply) => {
     reply.type('text/html');
@@ -96,11 +231,13 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     const { hf_token: _hfToken, ...publicConfig } = config;
     const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
     const scStatus = sc.getStatus();
+    const defaultModel = modelByName(config.default_model); // the config file may have a wrong name
 
     return {
       status: 'ok',
       version,
       loaded_model: speech.loadedModel(),
+      model_ready: !!defaultModel && isModelDownloaded(defaultModel, config.cache_dir),
       config: publicConfig,
       diarization: {
         available: scStatus === 'ready',
@@ -158,7 +295,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
       return reply.status(200).send({ status: 'already_downloaded', model: name });
     }
 
-    startPull(name, () => speech.pullModel(known.name, config.cache_dir));
+    void startPull(name, () => speech.pullModel(known.name, config.cache_dir));
     return reply.status(202).send({ status: 'downloading', model: name });
   });
 
@@ -196,147 +333,110 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     if (!model) {
       return reply.status(400).send({ error: `Unknown model: ${requestedModel}. Use GET /models to list available models.` });
     }
-    const modelName = model.name;
-    if (language !== 'auto' && model.languages && !model.languages.includes(language)) {
-      return reply.status(400).send({
-        error: `${modelName} does not support this language: ${language}. Use a Whisper model, such as ?model=whisper-medium, or one of: ${model.languages.join(', ')}.`,
-        code: 'unsupported_language',
-      });
-    }
-    if ((wantsWordTimestamps || wantsDiarize) && modelName === 'whisper-tiny') {
-      return reply.status(400).send({
-        error: 'whisper-tiny does not support word-level timestamps. Use whisper-base or larger.',
-        code: 'model_too_small',
-      });
-    }
-    if (wantsDiarize) {
-      const scStatus = getSidecar(config.sidecar_port ?? 9001, config.hf_token).getStatus();
-      // Only refuse early for problems that starting the sidecar cannot fix.
-      if (scStatus === 'python_missing' || scStatus === 'token_missing') {
-        return reply.status(503).send({
-          error: 'Diarisation is not set up. Run: transcribe diarize-setup',
-          diarization_status: scStatus,
-        });
-      }
-    }
+    const job: Job = { model, language, modelTtl, words: wantsWordTimestamps, diarize: wantsDiarize, numSpeakers };
+    checkJob(job, config);
 
     const chunks: Buffer[] = [];
     for await (const chunk of data.file) {
       chunks.push(chunk);
     }
     // The multipart parser cuts the stream off at the limit without raising an error here.
-    if (data.file.truncated) {
-      return reply.status(413).send({
-        error: `Audio file is too large. The maximum is ${Math.floor(maxUploadBytes / (1024 * 1024))} MB.`,
-        code: 'file_too_large',
-      });
-    }
+    if (data.file.truncated) throw tooLarge();
     const audioBuffer = Buffer.concat(chunks);
 
     if (audioBuffer.length === 0) {
       return reply.status(400).send({ error: 'Empty audio file' });
     }
 
-    // Set up SSE response headers before acquiring the mutex so the client receives
-    // a connection immediately — including a queued event if other requests are ahead.
-    if (wantsStream) {
-      reply.raw.setHeader('Content-Type', 'text/event-stream');
-      reply.raw.setHeader('Cache-Control', 'no-cache');
-      reply.raw.setHeader('Connection', 'keep-alive');
-      if (mutex.isLocked()) {
-        reply.raw.write(sseEvent({ status: 'queued' }));
-      }
-    }
-
-    const emit = (event: ProgressEvent) => {
-      serviceStatus = event;
-      if (wantsStream) {
-        reply.raw.write(sseEvent(event));
-      }
-    };
-
-    // Comments are ignored by SSE clients, but stop idle timeouts during long silent stretches.
-    const keepAlive = wantsStream
-      ? setInterval(() => reply.raw.write(': keep-alive\n\n'), KEEP_ALIVE_MS)
-      : undefined;
+    const events = wantsStream ? startEvents(reply) : null;
+    if (mutex.isLocked()) events?.send({ status: 'queued' });
 
     /** Send the final response, as the last SSE event or as plain JSON. */
     const respond = (code: number, payload: object) => {
-      if (!wantsStream) return reply.status(code).send(payload);
-      reply.raw.write(sseEvent({ status: code === 200 ? 'complete' : 'error', ...payload }));
-      reply.raw.end();
+      if (!events) return reply.status(code).send(payload);
+      events.send({ status: code === 200 ? 'complete' : 'error', ...payload });
+      events.end();
       return reply;
     };
 
-    waitingCount++;
-    const release = await mutex.acquire();
-    waitingCount--;
-
-    let jobDone!: () => void;
     try {
-      await pulls.get(modelName);
-      activeJob = { model: modelName, done: new Promise(resolve => { jobDone = resolve; }) };
-
-      const sc = wantsDiarize ? getSidecar(config.sidecar_port ?? 9001, config.hf_token) : null;
-      if (sc) {
-        try {
-          await sc.ensureReady();
-        } catch (err) {
-          return respond(503, {
-            error: 'Diarisation could not start. If you have not set it up yet, run: transcribe diarize-setup',
-            detail: err instanceof Error ? err.message : String(err),
-            diarization_status: sc.getStatus(),
-          });
-        }
-      }
-
-      const result = await speech.transcribe(audioBuffer, {
-        model: modelName,
-        language,
-        cacheDir: config.cache_dir,
-        modelTtl,
-        wordTimestamps: wantsWordTimestamps || wantsDiarize,
-        onProgress: emit,
-      });
-      if (!sc || !result.words?.length) return respond(200, result);
-
-      const diarizeResult = await sc.diarize(audioBuffer, numSpeakers);
-      return respond(200, {
-        ...result,
-        segments: alignWordsToDiarisation(result.words, diarizeResult.segments, wantsWordTimestamps),
-        speakers_detected: diarizeResult.speakers_detected,
-      });
-
+      return respond(200, await transcribeInTurn(audioBuffer, job, config, { onProgress: events?.send }));
     } catch (err) {
+      if (err instanceof RequestError) return respond(err.status, { error: err.message, code: err.code, ...err.details });
       const message = err instanceof Error ? err.message : String(err);
-      if (message.startsWith(ERR_BAD_AUDIO)) {
-        return respond(400, { error: message.replace(ERR_BAD_AUDIO + ' ', ''), code: 'invalid_audio' });
-      }
-      console.error('[server] Transcription error:', err);
-
-      // Word timestamp specific errors — surfaced with distinct codes.
-      if (message.startsWith(ERR_TINY_MODEL)) {
-        return respond(400, { error: message.replace(ERR_TINY_MODEL + ' ', ''), code: 'model_too_small' });
-      }
-      if (message.startsWith(ERR_BUG551)) {
-        return respond(500, { error: message.replace(ERR_BUG551 + ' ', ''), code: 'timestamp_error' });
-      }
       if (wantsStream) return respond(500, { error: message });
-
-      if (message.includes('offline') || message.includes('ENOTFOUND') || message.includes('ECONNREFUSED')) {
+      if (isOffline(message)) {
         return respond(503, {
-          error: 'Model not downloaded and network is unavailable. Download the model first with: transcribe pull ' + modelName,
+          error: 'Model not downloaded and network is unavailable. Download the model first with: transcribe pull ' + model.name,
         });
       }
       return respond(500, { error: 'Transcription failed', detail: message });
-    } finally {
-      clearInterval(keepAlive);
-      serviceStatus = { status: 'idle' };
-      activeJob = null;
-      jobDone?.();
-      release();
     }
   });
+
+  // ── For apps written for OpenAI ───────────────────────────────────────────
+
+  /** The recording, and every text field. Fields may come before or after the recording. */
+  async function readForm(request: FastifyRequest): Promise<{ audio: Buffer; fields: Map<string, string[]> }> {
+    const missing = () => new RequestError(400, 'no_file', 'No audio file provided. Send it as multipart form data, in a field named file.');
+    if (!request.isMultipart()) throw missing();
+    const fields = new Map<string, string[]>();
+    let audio: Buffer | undefined;
+    for await (const part of request.parts()) {
+      if (part.type === 'field') {
+        fields.set(part.fieldname, [...(fields.get(part.fieldname) ?? []), String(part.value)]);
+        continue;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of part.file) if (part.fieldname === 'file') chunks.push(chunk);
+      if (part.file.truncated) throw tooLarge();
+      if (part.fieldname === 'file') audio = Buffer.concat(chunks);
+    }
+    if (!audio) throw missing();
+    if (!audio.length) throw new RequestError(400, 'invalid_audio', 'Empty audio file');
+    return { audio, fields };
+  }
+
+  server.post('/v1/audio/transcriptions', async (request, reply) => {
+    const { audio, fields } = await readForm(request);
+    const config = await loadConfig();
+    const wanted = fromOpenAi(fields, config.default_model);
+    const language = languageCode(wanted.language ?? config.language);
+    if (!language) {
+      throw new RequestError(400, 'invalid_parameter', `Unknown language: ${wanted.language ?? config.language}. Use a code such as en, or leave it out.`);
+    }
+    const job: Job = {
+      model: modelByName(wanted.model)!,
+      language,
+      modelTtl: config.model_ttl,
+      words: wanted.words,
+      phrases: wanted.phrases,
+      diarize: wanted.diarize,
+    };
+    checkJob(job, config);
+
+    const events = wanted.stream ? startEvents(reply) : null;
+    const stream = events && new OpenAiStream(events.send);
+    try {
+      const result = await transcribeInTurn(audio, job, config, { onSettled: text => stream?.onText(text) });
+      if (!stream) {
+        const { type, body } = toOpenAi(result, wanted);
+        return reply.type(type).send(body);
+      }
+      stream.end(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const failure = err instanceof RequestError ? err : isOffline(message)
+        ? new RequestError(503, 'model_not_downloaded', `Model ${job.model.name} is not downloaded, and it could not be fetched. Check the network connection.`)
+        : new RequestError(500, 'transcription_failed', `Transcription failed: ${message}`);
+      if (!events) throw failure;
+      events.send(toOpenAiError(failure.status, failure.code, failure.message));
+    }
+    events?.end();
+    return reply;
+  });
+
+  server.get('/v1/models', async () => openAiModels());
 
   return server;
 }
@@ -362,4 +462,12 @@ export async function startServer(port?: number): Promise<void> {
   const host = process.env['HOST'] || (process.env['DOCKER_ENV'] === '1' ? '0.0.0.0' : '127.0.0.1');
   await server.listen({ port: listenPort, host });
   console.log(`[server] Transcription service listening on http://${host}:${listenPort}`);
+
+  const model = modelByName(config.default_model);
+  if (config.auto_download && model) {
+    void downloadUntilReady(
+      () => isModelDownloaded(model, config.cache_dir),
+      () => pulls.get(model.name) ?? startPull(model.name, () => speech.pullModel(model.name, config.cache_dir)),
+    );
+  }
 }

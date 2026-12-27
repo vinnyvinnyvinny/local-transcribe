@@ -49,6 +49,10 @@ src/
   index.ts             — entry point in Docker (starts the server)
   cli.ts               — the transcribe command
   server.ts            — HTTP routes, the job queue and model downloads
+  openai.ts            — turns OpenAI's requests into ours, and our answers into OpenAI's
+  phrases.ts           — joins timed words into subtitles
+  errors.ts            — problems reported to the caller
+  auto-download.ts     — downloads the default model at startup, if asked to
   access.ts            — which hosts and websites may use the service
   config.ts            — settings from the environment and ~/.transcribe/config.json
   models.ts            — known models and whether they are downloaded
