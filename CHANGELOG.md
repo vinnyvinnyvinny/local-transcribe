@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.2.0] — 2026-12-28
+
+### Added
+
+- **Every error has a fixed `code`** as well as a message, listed under [Errors](README.md#errors).
+
+### Fixed
+
+- For a body that isn't JSON, or an unknown address, `error` now says what went wrong, instead of only "Bad Request" or "Not Found". `message` still has it too.
+- Requests that say they are JSON but are empty, as some HTTP helpers send, are no longer refused for that.
+
+---
+
 ## [3.1.0] — 2026-12-27
 
 ### Added

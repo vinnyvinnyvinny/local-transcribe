@@ -167,3 +167,21 @@ test('bad requests are answered with 400 and a code, not a server error', async 
     assert.equal((await res.json()).code, 'no_file');
   }
 });
+
+test('other problems have a message and a code too, and an empty request may say it is JSON', async () => {
+  const json = { 'content-type': 'application/json' };
+  const send = async (method: string, path: string, init: RequestInit = {}) => {
+    const res = await fetch(url + path, { method, headers: json, ...init });
+    return [res.status, await res.json() as Record<string, any>] as const;
+  };
+  const [lost, nowhere] = await send('GET', '/nowhere');
+  assert.equal(lost, 404);
+  assert.deepEqual({ ...nowhere, error: '', message: '' }, { error: '', message: '', code: 'not_found', statusCode: 404 });
+  assert.equal((await send('GET', '/v1/nowhere'))[1]['error'].code, 'not_found');
+  const [bad, notJson] = await send('POST', '/models/unload', { body: '{bad' });
+  assert.equal(bad, 400);
+  assert.equal(notJson['code'], 'invalid_request');
+  assert.match(notJson['error'], /JSON/);
+  assert.equal((await send('POST', '/models/unload'))[0], 200);
+  assert.deepEqual(await send('POST', '/models/none/pull'), [404, { error: 'Unknown model: none', code: 'unknown_model' }]);
+});
