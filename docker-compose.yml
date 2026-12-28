@@ -20,6 +20,7 @@ services:
       - AUTO_DOWNLOAD=${AUTO_DOWNLOAD:-false}
       - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
       - API_KEY=${API_KEY:-}
+      - READ_API_KEY=${READ_API_KEY:-}
     volumes:
       - transcribe-models:/data
     # Enough for every model except whisper-large. See "Memory" in the README.

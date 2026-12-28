@@ -3,11 +3,11 @@ import multipart from '@fastify/multipart';
 import { Mutex } from 'async-mutex';
 import { loadConfig, wholeNumber, type ServiceConfig } from './config.js';
 import { RequestError } from './errors.js';
-import { keyRefusal } from './key.js';
 import { languageCode } from './languages.js';
 import { KNOWN_MODELS, modelByName, isModelDownloaded, type KnownModel } from './models.js';
 import { OpenAiStream, fromOpenAi, openAiModels, toOpenAi, toOpenAiError } from './openai.js';
 import { refusalReason } from './access.js';
+import { accessOf, checkAccess, READS, type Keys } from './access-level.js';
 import { downloadUntilReady } from './auto-download.js';
 import { SpeechProcess } from './backends/speech-process.js';
 import type { ProgressEvent, SettledEvent, TranscriptResult } from './backends/types.js';
@@ -67,6 +67,8 @@ function startPull(name: string, download: () => Promise<void>): Promise<void> {
   return done;
 }
 
+const keysOf = ({ api_key, read_api_key }: ServiceConfig): Keys => ({ apiKey: api_key, readApiKey: read_api_key });
+
 const KEEP_ALIVE_MS = 15_000;
 
 // Global service status — updated during each transcription request.
@@ -88,10 +90,18 @@ interface Job {
   phrases?: boolean;
   diarize: boolean;
   numSpeakers?: number;
+  /** Transcribing with a model that isn't there downloads it, which a read-only key can't do. */
+  mayDownload: boolean;
+}
+
+function checkDownloaded({ model, mayDownload }: Job, config: ServiceConfig): void {
+  if (mayDownload || isModelDownloaded(model, config.cache_dir)) return;
+  throw new RequestError(403, 'read_only_key', `Model ${model.name} is not downloaded, and this API key can only read, so it can't download it. Choose another model, or use the main key`);
 }
 
 /** Refuses what can't work before any time is spent on it. */
-function checkJob({ model, language, words, diarize }: Job, config: ServiceConfig): void {
+function checkJob(job: Job, config: ServiceConfig): void {
+  const { model, language, words, diarize } = job;
   if (language !== 'auto' && model.languages && !model.languages.includes(language)) {
     throw new RequestError(400, 'unsupported_language',
       `${model.name} does not support this language: ${language}. Set model to a Whisper model, such as whisper-medium, or use one of: ${model.languages.join(', ')}.`);
@@ -99,6 +109,8 @@ function checkJob({ model, language, words, diarize }: Job, config: ServiceConfi
   if ((words || diarize) && model.name === 'whisper-tiny') {
     throw new RequestError(400, 'model_too_small', 'whisper-tiny does not support word-level timestamps. Use whisper-base or larger.');
   }
+  // One that is being downloaded already is worth waiting for.
+  if (!pulls.has(model.name)) checkDownloaded(job, config);
   if (diarize) {
     const status = getSidecar(config.sidecar_port ?? 9001, config.hf_token).getStatus();
     // Only refuse early for problems that starting the sidecar cannot fix.
@@ -111,10 +123,11 @@ function checkJob({ model, language, words, diarize }: Job, config: ServiceConfi
 /** Waits for earlier jobs, then transcribes. */
 async function transcribeInTurn(
   audio: Buffer,
-  { model, language, modelTtl, words, phrases, diarize, numSpeakers }: Job,
+  job: Job,
   config: ServiceConfig,
   { onProgress, onSettled }: { onProgress?: (event: ProgressEvent) => void; onSettled?: (text: string) => void },
 ): Promise<TranscriptResult> {
+  const { model, language, modelTtl, words, phrases, diarize, numSpeakers } = job;
   waitingCount++;
   const release = await mutex.acquire();
   waitingCount--;
@@ -122,6 +135,7 @@ async function transcribeInTurn(
   let jobDone!: () => void;
   try {
     await pulls.get(model.name);
+    checkDownloaded(job, config);
     activeJob = { model: model.name, done: new Promise(resolve => { jobDone = resolve; }) };
 
     const sc = diarize ? getSidecar(config.sidecar_port ?? 9001, config.hf_token) : null;
@@ -205,13 +219,14 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
   });
 
   server.addHook('onRequest', async (request, reply) => {
-    const { allowed_hosts, api_key } = await loadConfig();
-    const refusal = refusalReason(request.headers.host, request.headers.origin, allowed_hosts);
+    const config = await loadConfig();
+    const refusal = refusalReason(request.headers.host, request.headers.origin, config.allowed_hosts);
     if (refusal) throw new RequestError(403, 'forbidden', refusal);
-    const needsKey = keyRefusal(api_key, request.routeOptions.url, request.headers.authorization);
-    if (needsKey) {
-      reply.header('www-authenticate', 'Bearer');
-      throw new RequestError(401, 'invalid_api_key', needsKey);
+    try {
+      checkAccess(keysOf(config), request);
+    } catch (err) {
+      if (err instanceof RequestError && err.status === 401) reply.header('www-authenticate', 'Bearer');
+      throw err;
     }
   });
 
@@ -242,8 +257,8 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
 
   server.get('/health', async () => {
     const config = await loadConfig();
-    // This endpoint is unauthenticated — never return the HuggingFace token or the API key.
-    const { hf_token: _hfToken, api_key: _apiKey, ...publicConfig } = config;
+    // This endpoint is unauthenticated — never return the HuggingFace token or the API keys.
+    const { hf_token: _hfToken, api_key: _apiKey, read_api_key: _readApiKey, ...publicConfig } = config;
     const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
     const scStatus = sc.getStatus();
     const defaultModel = modelByName(config.default_model); // the config file may have a wrong name
@@ -262,11 +277,13 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     };
   });
 
-  server.get('/status', async () => {
+  server.get('/access', READS, async request => ({ access: accessOf(keysOf(await loadConfig()), request) }));
+
+  server.get('/status', READS, async () => {
     return { ...serviceStatus, queue_depth: waitingCount };
   });
 
-  server.get('/models', async () => {
+  server.get('/models', READS, async () => {
     const config = await loadConfig();
     const loadedModel = speech.loadedModel();
     const models = KNOWN_MODELS.map(m => ({
@@ -314,7 +331,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     return reply.status(202).send({ status: 'downloading', model: name });
   });
 
-  server.post('/transcribe', async (request, reply) => {
+  server.post('/transcribe', READS, async (request, reply) => {
     const noFile = () => reply.status(400).send({
       error: 'No audio file provided. Send it as multipart form data, e.g. curl -F "audio=@file.mp3".',
       code: 'no_file',
@@ -348,7 +365,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     if (!model) {
       return reply.status(400).send({ error: `Unknown model: ${requestedModel}. Use GET /models to list available models.`, code: 'unknown_model' });
     }
-    const job: Job = { model, language, modelTtl, words: wantsWordTimestamps, diarize: wantsDiarize, numSpeakers };
+    const job: Job = { model, language, modelTtl, words: wantsWordTimestamps, diarize: wantsDiarize, numSpeakers, mayDownload: accessOf(keysOf(config), request) === 'read_write' };
     checkJob(job, config);
 
     const chunks: Buffer[] = [];
@@ -413,7 +430,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     return { audio, fields };
   }
 
-  server.post('/v1/audio/transcriptions', async (request, reply) => {
+  server.post('/v1/audio/transcriptions', READS, async (request, reply) => {
     const { audio, fields } = await readForm(request);
     const config = await loadConfig();
     const wanted = fromOpenAi(fields, config.default_model);
@@ -428,6 +445,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
       words: wanted.words,
       phrases: wanted.phrases,
       diarize: wanted.diarize,
+      mayDownload: accessOf(keysOf(config), request) === 'read_write',
     };
     checkJob(job, config);
 
@@ -452,7 +470,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     return reply;
   });
 
-  server.get('/v1/models', async () => openAiModels());
+  server.get('/v1/models', READS, async () => openAiModels());
 
   return server;
 }

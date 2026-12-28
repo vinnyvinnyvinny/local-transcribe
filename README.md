@@ -243,6 +243,7 @@ Errors are JSON with a message for people in `error`, and a fixed name for progr
 |---|---|---|
 | 400 | `no_file`, `invalid_audio`, `invalid_parameter`, `model_too_small`, `unsupported_language`, `unknown_model`, `invalid_request` | Something is wrong with the request |
 | 401 | `invalid_api_key` | An [API key](#api-key) is set, and the request didn't send it |
+| 403 | `read_only_key` | The request would change something, and was sent with the `READ_API_KEY`. See [Read-only key](#read-only-key) |
 | 403 | `forbidden` | The request came from another website or an unknown host name — see [Network access](#network-access) |
 | 404 | `unknown_model`, `not_found` | No such model or address |
 | 413 | `file_too_large` | The file is over 500 MB |
@@ -310,9 +311,10 @@ Set via environment variables — add them to your `.env` file (Docker Compose) 
 | `HOST` | `127.0.0.1` | Address to listen on without Docker |
 | `ALLOWED_HOSTS` | — | Extra host names to accept, comma-separated |
 | `API_KEY` | — | A key that every request must send. See [API key](#api-key) |
+| `READ_API_KEY` | — | A second key that can't change anything. See [Read-only key](#read-only-key) |
 | `WHISPER_CACHE_DIR` | `~/.transcribe/models` | Where speech models are stored without Docker. With Docker they are in the `transcribe-models` volume |
 
-All settings except `API_KEY` can also be set in `~/.transcribe/config.json` (npm installs) — environment variables take precedence. An invalid environment variable stops the service from starting, with a message saying which one.
+All settings except `API_KEY` and `READ_API_KEY` can also be set in `~/.transcribe/config.json` (npm installs) — environment variables take precedence. An invalid environment variable stops the service from starting, with a message saying which one.
 
 ## Privacy
 
@@ -354,10 +356,19 @@ curl http://localhost:9876/models -H "Authorization: Bearer YOUR_KEY"
 Apps written for OpenAI send it this way already: put it in their API key setting. The browser page asks for it, and forgets it when you close the tab. To check that it is on, the same command without the header should answer `401`.
 
 - `GET /health` and the page itself stay open, so that Docker and apps can see the service is running. Neither shows your data or the key.
-- There is one key for everything: whoever has it can do anything the service can.
+- Whoever has this key can do anything the service can. For apps that only need to use it, there is a [read-only key](#read-only-key).
 - **The key isn't encrypted on its way,** and nor is anything else. Beyond this computer, use a network you trust, or put a proxy with HTTPS in front.
 
-The `transcribe` command reads the same setting. It can't be set in `config.json`.
+The `transcribe` command reads the same setting. Neither key can be set in `config.json`.
+
+### Read-only key
+
+An app or person that only uses the service can have a key that can't change it. Make another key, and put it in `.env` as `READ_API_KEY=...`, beside `API_KEY`. Then give them this key instead.
+
+- It can transcribe, and see which models there are. It can't download a model, or unload the one in memory: those answer `403`, with the code `read_only_key`. The browser page works with it, and hides what it can't do.
+- Transcribing with a model that isn't there normally downloads it. With this key, it's refused instead.
+- If you set up diarisation, its own model can still be downloaded the first time it's used.
+- It needs `API_KEY` too, and must be different. Otherwise the service refuses to start.
 
 ### From another container
 
@@ -441,6 +452,10 @@ With `docker run`:
 docker rm -f transcribe
 docker volume rm transcribe-models  # also removes downloaded models
 ```
+
+## What a key allows
+
+`GET /access` answers `{ "access": "read_only" }` if it was sent the `READ_API_KEY`, and `read_write` if the request can also make changes, including when the service has no key.
 
 ## Health check
 

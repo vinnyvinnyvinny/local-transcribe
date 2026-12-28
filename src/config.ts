@@ -1,6 +1,7 @@
 import { cosmiconfig } from 'cosmiconfig';
 import { homedir } from 'os';
 import { join } from 'path';
+import { checkKeys } from './access-level.js';
 import { readKey } from './key.js';
 import { languageCode } from './languages.js';
 import { KNOWN_MODELS, modelByName } from './models.js';
@@ -27,6 +28,8 @@ export interface ServiceConfig {
   allowed_hosts: string[];
   /** If set, every request except for the page and /health needs it. Only read from the environment. */
   api_key: string | null;
+  /** If set, this key can use only the requests that change nothing. Only read from the environment. */
+  read_api_key: string | null;
 }
 
 /** A whole number of at least `min`, or undefined if the text is anything else. */
@@ -72,6 +75,7 @@ const DEFAULT_CONFIG: ServiceConfig = {
   auto_download: false,
   allowed_hosts: [],
   api_key: null,
+  read_api_key: null,
 };
 
 export const CONFIG_PATH = join(homedir(), '.transcribe', 'config.json');
@@ -88,6 +92,8 @@ export async function loadConfig(): Promise<ServiceConfig> {
   } catch {
     // Config file absent or unreadable — use defaults.
   }
-  // Not from the file: that is read for every request, so a mistake in it would remove the key.
-  return { ...DEFAULT_CONFIG, ...file, ...fromEnvironment(), api_key: readKey('API_KEY', process.env['API_KEY']) };
+  // Not from the file: that is read for every request, so a mistake in it would remove the keys.
+  const keys = { apiKey: readKey('API_KEY', process.env['API_KEY']), readApiKey: readKey('READ_API_KEY', process.env['READ_API_KEY']) };
+  checkKeys(keys);
+  return { ...DEFAULT_CONFIG, ...file, ...fromEnvironment(), api_key: keys.apiKey, read_api_key: keys.readApiKey };
 }
