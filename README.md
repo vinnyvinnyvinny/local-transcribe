@@ -9,8 +9,8 @@ It is part of [local-ai-kit](https://github.com/vinnyvinnyvinny/local-ai-kit), t
 **1. Download the compose file and create your config:**
 
 ```bash
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.2.0/docker-compose.yml
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.2.0/.env.example
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.3.0/docker-compose.yml
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.3.0/.env.example
 cp .env.example .env
 ```
 
@@ -57,7 +57,7 @@ docker compose down
 ## Quick start (single docker run)
 
 ```bash
-docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:3.2.0
+docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:3.3.0
 ```
 
 Open http://localhost:9876 — drag and drop an audio file to transcribe.
@@ -467,7 +467,7 @@ The response includes diarisation status, and `model_ready`, which says whether 
 ```json
 {
   "status": "ok",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "model_ready": true,
   "diarization": {
     "available": true,
