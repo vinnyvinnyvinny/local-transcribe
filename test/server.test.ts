@@ -145,7 +145,7 @@ test('a failed download is reported by GET /models', async () => {
 test('the web page script is valid JavaScript', async () => {
   const html = await (await fetch(url)).text();
   const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-  assert.equal(scripts.length, 2); // asking for the key, then the page itself
+  assert.equal(scripts.length, 3); // asking for the key, what it allows, then the page itself
   for (const [, script] of scripts) assert.doesNotThrow(() => new Function(script)); // parses without running
 });
 
@@ -184,4 +184,50 @@ test('other problems have a message and a code too, and an empty request may say
   assert.match(notJson['error'], /JSON/);
   assert.equal((await send('POST', '/models/unload'))[0], 200);
   assert.deepEqual(await send('POST', '/models/none/pull'), [404, { error: 'Unknown model: none', code: 'unknown_model' }]);
+});
+
+test('the read-only key can use the service, but not change its models', async () => {
+  Object.assign(process.env, { API_KEY: 'main-key-1', READ_API_KEY: 'reader-key-2' });
+  const ask = async (method: string, address: string, key?: string, form = false) => {
+    const body = new FormData();
+    for (const name of ['audio', 'file']) if (address.startsWith('/v1/') === (name === 'file')) body.append(name, new Blob([new Uint8Array(10)]), 'audio.wav');
+    const res = await fetch(url + address, { method, headers: key ? { authorization: `Bearer ${key}` } : {}, ...(form && { body }) });
+    const text = await res.text();
+    const answer = text.startsWith('{') ? JSON.parse(text) : {};
+    return { status: res.status, code: answer.code ?? answer.error?.code, text };
+  };
+  try {
+    // Without a recording, the last two are refused for that, so the key was accepted.
+    for (const [method, address, status] of [['GET', '/status', 200], ['GET', '/models', 200], ['GET', '/v1/models', 200], ['POST', '/transcribe', 400], ['POST', '/v1/audio/transcriptions', 400]] as const) {
+      assert.equal((await ask(method, address, 'reader-key-2')).status, status, address);
+      assert.equal((await ask(method, address)).status, 401, address);
+    }
+    for (const address of ['/models/whisper-tiny/pull', '/models/unload']) {
+      const refused = await ask('POST', address, 'reader-key-2');
+      assert.deepEqual([refused.status, refused.code], [403, 'read_only_key'], address);
+      assert.equal((await ask('POST', address)).status, 401, address);
+    }
+    assert.equal((await ask('POST', '/models/other/pull', 'main-key-1')).code, 'unknown_model');
+
+    // Transcribing would download the model, and nothing is downloaded here.
+    for (const address of ['/transcribe', '/transcribe?stream=true', '/transcribe?model=whisper-tiny', '/v1/audio/transcriptions']) {
+      const refused = await ask('POST', address, 'reader-key-2', true);
+      assert.deepEqual([refused.status, refused.code], [403, 'read_only_key'], address);
+    }
+    assert.ok(JSON.parse((await ask('GET', '/models', 'reader-key-2')).text).models.every((m: { downloaded: boolean; downloading: boolean }) => !m.downloaded && !m.downloading));
+
+    assert.equal((await ask('GET', '/access', 'reader-key-2')).text, '{"access":"read_only"}');
+    assert.equal((await ask('GET', '/access', 'main-key-1')).text, '{"access":"read_write"}');
+    assert.equal((await ask('GET', '/nothing-here', 'reader-key-2')).status, 404);
+    for (const address of ['/', '/health']) assert.doesNotMatch((await ask('GET', address)).text, /main-key-1|reader-key-2|api_key/);
+
+    const { loadConfig } = await import('../src/config.js');
+    process.env['API_KEY'] = '';
+    await assert.rejects(loadConfig(), /^Error: READ_API_KEY needs API_KEY(?!.*reader)/);
+    process.env['API_KEY'] = 'reader-key-2';
+    await assert.rejects(loadConfig(), /^Error: READ_API_KEY must be different(?!.*reader)/);
+  } finally {
+    delete process.env['API_KEY'];
+    delete process.env['READ_API_KEY'];
+  }
 });

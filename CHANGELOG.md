@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.3.0] — 2026-12-28
+
+### Added
+
+- **An optional read-only key.** Set `READ_API_KEY` as well as `API_KEY`, and give it to apps and people who should use the service but not change its models. The browser page works with it, and hides what it can't do. With Docker, download the new `docker-compose.yml`: older ones don't pass it on. `GET /access` says which kind of key was sent. Transcribing with a model that isn't downloaded is refused with this key, instead of downloading it.
+
+---
+
 ## [3.2.0] — 2026-12-28
 
 ### Added

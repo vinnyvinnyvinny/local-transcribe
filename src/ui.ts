@@ -1,4 +1,5 @@
 import { KEY_FORM } from './key.js';
+import { READ_ONLY_PAGE } from './read-only-page.js';
 import { LANGUAGES } from './languages.js';
 
 export const UI_HTML = `<!DOCTYPE html>
@@ -389,7 +390,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
 #numSpeakersRow { margin-top: 12px; }
 </style>
 </head>
-<body>${KEY_FORM}
+<body>${KEY_FORM}${READ_ONLY_PAGE}
 <div class="wrap">
   <header>
     <h1>Transcription Tester</h1>
@@ -414,7 +415,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
     </div>
     <div class="model-state-right">
       <span class="badge" id="ttlBadge" style="display:none"></span>
-      <button class="btn-unload" id="unloadBtn" style="display:none">Unload</button>
+      <button class="btn-unload write" id="unloadBtn" style="display:none">Unload</button>
     </div>
   </div>
 
@@ -853,7 +854,7 @@ input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
         statusEl.appendChild(b);
       } else {
         var dlBtn = document.createElement('button');
-        dlBtn.className = 'btn-dl';
+        dlBtn.className = 'btn-dl write';
         dlBtn.textContent = m.download_error ? 'Retry' : 'Download';
         if (m.download_error) {
           var failed = document.createElement('span');
