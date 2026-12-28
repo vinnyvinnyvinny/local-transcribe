@@ -103,7 +103,7 @@ function checkJob({ model, language, words, diarize }: Job, config: ServiceConfi
     const status = getSidecar(config.sidecar_port ?? 9001, config.hf_token).getStatus();
     // Only refuse early for problems that starting the sidecar cannot fix.
     if (status === 'python_missing' || status === 'token_missing') {
-      throw new RequestError(503, undefined, 'Diarisation is not set up. Run: transcribe diarize-setup', { diarization_status: status });
+      throw new RequestError(503, 'diarization_not_ready', 'Diarisation is not set up. Run: transcribe diarize-setup', { diarization_status: status });
     }
   }
 }
@@ -129,7 +129,7 @@ async function transcribeInTurn(
       try {
         await sc.ensureReady();
       } catch (err) {
-        throw new RequestError(503, undefined, 'Diarisation could not start. If you have not set it up yet, run: transcribe diarize-setup', {
+        throw new RequestError(503, 'diarization_not_ready', 'Diarisation could not start. If you have not set it up yet, run: transcribe diarize-setup', {
           detail: err instanceof Error ? err.message : String(err),
           diarization_status: sc.getStatus(),
         });
@@ -197,6 +197,13 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
   const server = Fastify({ logger: false });
   server.register(multipart, { limits: { fileSize: maxUploadBytes } });
 
+  // Some HTTP helpers say that every request is JSON, even one with nothing in it, such as a delete.
+  const parseJson = server.getDefaultJsonParser('error', 'error');
+  server.addContentTypeParser('application/json', { parseAs: 'string' }, (request, body, done) => {
+    if (body.length === 0) done(null, undefined);
+    else void parseJson(request, body as string, done);
+  });
+
   server.addHook('onRequest', async (request, reply) => {
     const { allowed_hosts, api_key } = await loadConfig();
     const refusal = refusalReason(request.headers.host, request.headers.origin, allowed_hosts);
@@ -210,18 +217,20 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
 
   const isOpenAi = (request: FastifyRequest) => request.url.startsWith('/v1/');
 
+  // For problems the service doesn't raise itself. Earlier versions gave `message` and `statusCode`, so they stay.
+  const sendOther = (request: FastifyRequest, reply: FastifyReply, status: number, code: string, message: string) =>
+    reply.status(status).send(isOpenAi(request) ? toOpenAiError(status, code, message) : { error: message, code, message, statusCode: status });
+
   server.setErrorHandler((err: FastifyError | RequestError, request, reply) => {
     if (err instanceof RequestError) {
       const { status, code, message, details } = err;
       return reply.status(status).send(isOpenAi(request) ? toOpenAiError(status, code, message) : { error: message, code, ...details });
     }
-    if (!isOpenAi(request)) return reply.send(err); // Fastify's usual answer
-    if (err.statusCode && err.statusCode < 500) {
-      return reply.status(err.statusCode).send(toOpenAiError(err.statusCode, 'invalid_request', err.message));
-    }
+    if (err.statusCode && err.statusCode < 500) return sendOther(request, reply, err.statusCode, 'invalid_request', err.message);
     console.error('[server]', err);
-    return reply.status(500).send(toOpenAiError(500, 'internal_error', err.message));
+    return sendOther(request, reply, 500, 'internal_error', err.message);
   });
+  server.setNotFoundHandler((request, reply) => sendOther(request, reply, 404, 'not_found', 'There is nothing at this address'));
 
   const tooLarge = () => new RequestError(413, 'file_too_large',
     `Audio file is too large. The maximum is ${Math.floor(maxUploadBytes / (1024 * 1024))} MB.`);
@@ -291,7 +300,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
 
     const known = modelByName(requested);
     if (!known) {
-      return reply.status(404).send({ error: `Unknown model: ${requested}` });
+      return reply.status(404).send({ error: `Unknown model: ${requested}`, code: 'unknown_model' });
     }
     const { name } = known;
     if (pulls.has(name)) {
@@ -337,7 +346,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     const requestedModel = query['model'] || config.default_model;
     const model = modelByName(requestedModel);
     if (!model) {
-      return reply.status(400).send({ error: `Unknown model: ${requestedModel}. Use GET /models to list available models.` });
+      return reply.status(400).send({ error: `Unknown model: ${requestedModel}. Use GET /models to list available models.`, code: 'unknown_model' });
     }
     const job: Job = { model, language, modelTtl, words: wantsWordTimestamps, diarize: wantsDiarize, numSpeakers };
     checkJob(job, config);
@@ -351,7 +360,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     const audioBuffer = Buffer.concat(chunks);
 
     if (audioBuffer.length === 0) {
-      return reply.status(400).send({ error: 'Empty audio file' });
+      return reply.status(400).send({ error: 'Empty audio file', code: 'invalid_audio' });
     }
 
     const events = wantsStream ? startEvents(reply) : null;
@@ -370,13 +379,14 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     } catch (err) {
       if (err instanceof RequestError) return respond(err.status, { error: err.message, code: err.code, ...err.details });
       const message = err instanceof Error ? err.message : String(err);
-      if (wantsStream) return respond(500, { error: message });
+      if (wantsStream) return respond(500, { error: message, code: 'transcription_failed' });
       if (isOffline(message)) {
         return respond(503, {
           error: 'Model not downloaded and network is unavailable. Download the model first with: transcribe pull ' + model.name,
+          code: 'model_not_downloaded',
         });
       }
-      return respond(500, { error: 'Transcription failed', detail: message });
+      return respond(500, { error: 'Transcription failed', code: 'transcription_failed', detail: message });
     }
   });
 

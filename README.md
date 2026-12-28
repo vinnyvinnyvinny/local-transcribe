@@ -9,8 +9,8 @@ It is part of [local-ai-kit](https://github.com/vinnyvinnyvinny/local-ai-kit), t
 **1. Download the compose file and create your config:**
 
 ```bash
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.1.0/docker-compose.yml
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.1.0/.env.example
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.2.0/docker-compose.yml
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.2.0/.env.example
 cp .env.example .env
 ```
 
@@ -57,7 +57,7 @@ docker compose down
 ## Quick start (single docker run)
 
 ```bash
-docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:3.1.0
+docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:3.2.0
 ```
 
 Open http://localhost:9876 — drag and drop an audio file to transcribe.
@@ -237,16 +237,17 @@ curl http://localhost:9876/v1/audio/transcriptions \
 
 ## Errors
 
-Errors are JSON with an `error` message and usually a `code`. With `?stream=true`, errors found once work has started arrive as an event with `"status": "error"`.
+Errors are JSON with a message for people in `error`, and a fixed name for programs in `code`. With `?stream=true`, errors found once work has started arrive as an event with `"status": "error"`.
 
 | Status | `code` | Meaning |
 |---|---|---|
-| 400 | `no_file`, `invalid_audio`, `invalid_parameter`, `model_too_small`, `unsupported_language` | Something is wrong with the request |
+| 400 | `no_file`, `invalid_audio`, `invalid_parameter`, `model_too_small`, `unsupported_language`, `unknown_model`, `invalid_request` | Something is wrong with the request |
 | 401 | `invalid_api_key` | An [API key](#api-key) is set, and the request didn't send it |
 | 403 | `forbidden` | The request came from another website or an unknown host name — see [Network access](#network-access) |
+| 404 | `unknown_model`, `not_found` | No such model or address |
 | 413 | `file_too_large` | The file is over 500 MB |
-| 500 | | Transcription failed; `detail` says why |
-| 503 | | Diarisation is not set up, or the model could not be downloaded |
+| 500 | `transcription_failed`, `internal_error` | Transcription failed; `detail` says why |
+| 503 | `diarization_not_ready`, `model_not_downloaded` | Diarisation is not set up, or the model could not be downloaded |
 
 ---
 
@@ -451,7 +452,7 @@ The response includes diarisation status, and `model_ready`, which says whether 
 ```json
 {
   "status": "ok",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "model_ready": true,
   "diarization": {
     "available": true,
@@ -536,6 +537,10 @@ Recordings can be any length, up to the 500 MB upload limit. They are heard in w
 - Telephony / compressed: DER ~27%
 - Ambient / crosstalk: DER ~22–47%+
 - At least 5–10 seconds of speech per speaker for reliable identification
+
+## Development
+
+Its errors, field names and settings follow [the rules that all of local-ai-kit's tools share](https://github.com/vinnyvinnyvinny/local-ai-kit/blob/main/CONVENTIONS.md).
 
 ## Licence
 
