@@ -2,6 +2,8 @@
 
 Local speech-to-text service powered by Whisper and Parakeet. HTTP API, browser UI, optional speaker diarisation.
 
+It is part of [local-ai-kit](https://github.com/vinnyvinnyvinny/local-ai-kit), the local building blocks for AI apps. The kit can put it inside your Docker Compose app, or run it alongside speech, search by meaning and links between things.
+
 ## Quick start (Docker Compose)
 
 **1. Download the compose file and create your config:**
