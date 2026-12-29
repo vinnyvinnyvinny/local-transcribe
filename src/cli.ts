@@ -214,7 +214,7 @@ program
   .action(async () => {
     const { loadConfig } = await import('./config.js');
     const config = await loadConfig();
-    console.log(JSON.stringify({ ...config, hf_token: config.hf_token ? '(set)' : undefined, api_key: config.api_key ? '(set)' : undefined, read_api_key: config.read_api_key ? '(set)' : undefined }, null, 2));
+    console.log(JSON.stringify({ ...config, hf_token: config.hf_token ? '(set)' : undefined, api_key: config.api_key ? '(set)' : undefined, read_api_key: config.read_api_key ? '(set)' : undefined, shared_api_key: config.shared_api_key ? '(set)' : undefined, shared_read_api_key: config.shared_read_api_key ? '(set)' : undefined }, null, 2));
   });
 
 program

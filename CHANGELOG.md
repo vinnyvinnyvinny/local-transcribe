@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.5.0] — 2026-12-29
+
+### Changed
+
+- In [local-ai-kit](https://github.com/vinnyvinnyvinny/local-ai-kit), the keys that all the tools share now work here even if this tool has its own. Before, its own replaced them. Outside the kit, nothing changes.
+
+---
+
 ## [3.4.0] — 2026-12-29
 
 ### Changed

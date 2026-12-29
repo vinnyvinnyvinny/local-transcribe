@@ -29,6 +29,9 @@ export interface ServiceConfig {
   api_key: string | null;
   /** If set, this key can use only the requests that change nothing. Only read from the environment. */
   read_api_key: string | null;
+  /** Keys that local-ai-kit shares between its services. They work beside the two above. */
+  shared_api_key: string | null;
+  shared_read_api_key: string | null;
 }
 
 /** A whole number of at least `min`, or undefined if the text is anything else. */
@@ -75,6 +78,8 @@ const DEFAULT_CONFIG: ServiceConfig = {
   allowed_hosts: [],
   api_key: null,
   read_api_key: null,
+  shared_api_key: null,
+  shared_read_api_key: null,
 };
 
 export const CONFIG_PATH = join(homedir(), '.transcribe', 'config.json');
@@ -93,5 +98,5 @@ export async function loadConfig(): Promise<ServiceConfig> {
   }
   // Not from the file: that is read for every request, so a mistake in it would remove the keys.
   const keys = readKeys(process.env);
-  return { ...DEFAULT_CONFIG, ...file, ...fromEnvironment(), api_key: keys.apiKey, read_api_key: keys.readApiKey };
+  return { ...DEFAULT_CONFIG, ...file, ...fromEnvironment(), api_key: keys.apiKey, read_api_key: keys.readApiKey, shared_api_key: keys.sharedApiKey, shared_read_api_key: keys.sharedReadApiKey };
 }

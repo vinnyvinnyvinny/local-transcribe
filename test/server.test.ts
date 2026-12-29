@@ -221,7 +221,27 @@ test('the read-only key can use the service, but not change its models', async (
     assert.equal((await ask('GET', '/nothing-here', 'reader-key-2')).status, 404);
     for (const address of ['/', '/health']) assert.doesNotMatch((await ask('GET', address)).text, /main-key-1|reader-key-2|api_key/);
 
+    // The keys that the kit shares work beside its own.
+    Object.assign(process.env, { SHARED_API_KEY: 'shared-main-3', SHARED_READ_API_KEY: 'shared-reader-4' });
+    for (const [key, access] of [['main-key-1', 'read_write'], ['shared-main-3', 'read_write'], ['reader-key-2', 'read_only'], ['shared-reader-4', 'read_only']] as const) {
+      assert.equal((await ask('GET', '/access', key)).text, `{"access":"${access}"}`, key);
+      assert.equal((await ask('POST', '/models/other/pull', key)).code, access === 'read_only' ? 'read_only_key' : 'unknown_model', key);
+      assert.equal((await ask('POST', '/transcribe', key)).status, 400, key);
+    }
+    assert.equal((await ask('POST', '/transcribe', 'shared-reader-4', true)).code, 'read_only_key');
+    assert.equal((await ask('GET', '/access', 'other')).status, 401);
+    for (const address of ['/', '/health', '/status']) assert.doesNotMatch((await ask('GET', address, 'main-key-1')).text, /main-key-1|reader-key-2|shared-main-3|shared-reader-4|api_key/);
     const { loadConfig } = await import('../src/config.js');
+    process.env['SHARED_READ_API_KEY'] = 'main-key-1';
+    await assert.rejects(loadConfig(), /^Error: READ_API_KEY must be different(?!.*main-key)/);
+    // One doesn't count for a kind that was turned off.
+    process.env['READ_API_KEY'] = '';
+    process.env['SHARED_READ_API_KEY'] = 'shared-reader-4';
+    assert.equal((await ask('GET', '/access', 'shared-reader-4')).status, 401);
+    process.env['READ_API_KEY'] = 'reader-key-2';
+    delete process.env['SHARED_API_KEY'];
+    delete process.env['SHARED_READ_API_KEY'];
+
     // Without a main key, it is needed for every request, and nobody can make changes.
     process.env['API_KEY'] = '';
     for (const address of ['/', '/health']) assert.equal((await ask('GET', address)).status, 200, address);
@@ -248,6 +268,8 @@ test('the read-only key can use the service, but not change its models', async (
   } finally {
     delete process.env['API_KEY'];
     delete process.env['READ_API_KEY'];
+    delete process.env['SHARED_API_KEY'];
+    delete process.env['SHARED_READ_API_KEY'];
     delete process.env['OWN_KEYS'];
   }
 });
