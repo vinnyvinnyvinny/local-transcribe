@@ -67,7 +67,7 @@ function startPull(name: string, download: () => Promise<void>): Promise<void> {
   return done;
 }
 
-const keysOf = ({ api_key, read_api_key }: ServiceConfig): Keys => ({ apiKey: api_key, readApiKey: read_api_key });
+const keysOf = (config: ServiceConfig): Keys => ({ apiKey: config.api_key, readApiKey: config.read_api_key, sharedApiKey: config.shared_api_key, sharedReadApiKey: config.shared_read_api_key });
 
 const KEEP_ALIVE_MS = 15_000;
 
@@ -258,7 +258,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
   server.get('/health', async () => {
     const config = await loadConfig();
     // This endpoint is unauthenticated — never return the HuggingFace token or the API keys.
-    const { hf_token: _hfToken, api_key: _apiKey, read_api_key: _readApiKey, ...publicConfig } = config;
+    const { hf_token: _hfToken, api_key: _apiKey, read_api_key: _readApiKey, shared_api_key: _sharedApiKey, shared_read_api_key: _sharedReadApiKey, ...publicConfig } = config;
     const sc = getSidecar(config.sidecar_port ?? 9001, config.hf_token);
     const scStatus = sc.getStatus();
     const defaultModel = modelByName(config.default_model); // the config file may have a wrong name
