@@ -1,8 +1,7 @@
 import { cosmiconfig } from 'cosmiconfig';
 import { homedir } from 'os';
 import { join } from 'path';
-import { checkKeys } from './access-level.js';
-import { readKey } from './key.js';
+import { readKeys } from './access-level.js';
 import { languageCode } from './languages.js';
 import { KNOWN_MODELS, modelByName } from './models.js';
 
@@ -93,7 +92,6 @@ export async function loadConfig(): Promise<ServiceConfig> {
     // Config file absent or unreadable — use defaults.
   }
   // Not from the file: that is read for every request, so a mistake in it would remove the keys.
-  const keys = { apiKey: readKey('API_KEY', process.env['API_KEY']), readApiKey: readKey('READ_API_KEY', process.env['READ_API_KEY']) };
-  checkKeys(keys);
+  const keys = readKeys(process.env);
   return { ...DEFAULT_CONFIG, ...file, ...fromEnvironment(), api_key: keys.apiKey, read_api_key: keys.readApiKey };
 }
