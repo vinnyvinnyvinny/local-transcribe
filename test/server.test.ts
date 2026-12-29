@@ -222,12 +222,32 @@ test('the read-only key can use the service, but not change its models', async (
     for (const address of ['/', '/health']) assert.doesNotMatch((await ask('GET', address)).text, /main-key-1|reader-key-2|api_key/);
 
     const { loadConfig } = await import('../src/config.js');
+    // Without a main key, it is needed for every request, and nobody can make changes.
     process.env['API_KEY'] = '';
-    await assert.rejects(loadConfig(), /^Error: READ_API_KEY needs API_KEY(?!.*reader)/);
+    for (const address of ['/', '/health']) assert.equal((await ask('GET', address)).status, 200, address);
+    assert.equal((await ask('GET', '/access', 'reader-key-2')).text, '{"access":"read_only"}');
+    assert.equal((await ask('GET', '/models', 'reader-key-2')).status, 200);
+    assert.equal((await ask('GET', '/nothing-here', 'reader-key-2')).status, 404);
+    const unloading = await ask('POST', '/models/unload', 'reader-key-2');
+    assert.deepEqual([unloading.status, unloading.code], [403, 'read_only_key']);
+    assert.match(unloading.text, /no main API key/);
+    assert.equal((await ask('POST', '/transcribe', 'reader-key-2', true)).code, 'read_only_key');
+    for (const key of [undefined, 'other']) {
+      for (const address of ['/models', '/access', '/nothing-here']) assert.equal((await ask('GET', address, key)).status, 401, address);
+      assert.equal((await ask('POST', '/models/unload', key)).status, 401);
+    }
+
+    // Unless the kit says the main key was turned off, and this one is shared.
+    for (const [own, expected] of [['main', null], ['read', 'reader-key-2'], ['main,read', 'reader-key-2']] as const) {
+      process.env['OWN_KEYS'] = own;
+      assert.equal((await loadConfig()).read_api_key, expected, own);
+    }
+    delete process.env['OWN_KEYS'];
     process.env['API_KEY'] = 'reader-key-2';
     await assert.rejects(loadConfig(), /^Error: READ_API_KEY must be different(?!.*reader)/);
   } finally {
     delete process.env['API_KEY'];
     delete process.env['READ_API_KEY'];
+    delete process.env['OWN_KEYS'];
   }
 });

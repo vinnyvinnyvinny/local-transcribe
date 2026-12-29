@@ -9,8 +9,8 @@ It is part of [local-ai-kit](https://github.com/vinnyvinnyvinny/local-ai-kit), t
 **1. Download the compose file and create your config:**
 
 ```bash
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.3.0/docker-compose.yml
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.3.0/.env.example
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.4.0/docker-compose.yml
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.4.0/.env.example
 cp .env.example .env
 ```
 
@@ -57,7 +57,7 @@ docker compose down
 ## Quick start (single docker run)
 
 ```bash
-docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:3.3.0
+docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:3.4.0
 ```
 
 Open http://localhost:9876 — drag and drop an audio file to transcribe.
@@ -368,7 +368,8 @@ An app or person that only uses the service can have a key that can't change it.
 - It can transcribe, and see which models there are. It can't download a model, or unload the one in memory: those answer `403`, with the code `read_only_key`. The browser page works with it, and hides what it can't do.
 - Transcribing with a model that isn't there normally downloads it. With this key, it's refused instead.
 - If you set up diarisation, its own model can still be downloaded the first time it's used.
-- It needs `API_KEY` too, and must be different. Otherwise the service refuses to start.
+- It must be different from `API_KEY`, or the service refuses to start.
+- **With only this key, and no `API_KEY`, the service is read-only for everyone.** Every request then needs it, and nobody can make changes until you set `API_KEY`.
 
 ### From another container
 
@@ -467,7 +468,7 @@ The response includes diarisation status, and `model_ready`, which says whether 
 ```json
 {
   "status": "ok",
-  "version": "3.3.0",
+  "version": "3.4.0",
   "model_ready": true,
   "diarization": {
     "available": true,

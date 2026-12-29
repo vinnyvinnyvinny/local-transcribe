@@ -25,8 +25,9 @@ function readPid(): number | null {
 /** The headers that let the service know this is allowed, if it needs an API key. */
 async function withKey(): Promise<Record<string, string>> {
   const { loadConfig } = await import('./config.js');
-  const { api_key } = await loadConfig();
-  return api_key ? { authorization: `Bearer ${api_key}` } : {};
+  const { api_key, read_api_key } = await loadConfig();
+  const key = api_key ?? read_api_key;
+  return key ? { authorization: `Bearer ${key}` } : {};
 }
 
 /** Where the service is listening: the port it was started on, or the configured one if not known. */

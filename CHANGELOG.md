@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.4.0] — 2026-12-29
+
+### Changed
+
+- `READ_API_KEY` now works without `API_KEY`. Every request then needs it, and nobody can make changes. Before, the service refused to start.
+
+---
+
 ## [3.3.0] — 2026-12-28
 
 ### Added
