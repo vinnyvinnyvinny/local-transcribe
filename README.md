@@ -9,8 +9,8 @@ It is part of [local-ai-kit](https://github.com/vinnyvinnyvinny/local-ai-kit), t
 **1. Download the compose file and create your config:**
 
 ```bash
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.5.0/docker-compose.yml
-curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.5.0/.env.example
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.6.0/docker-compose.yml
+curl -O https://raw.githubusercontent.com/vinnyvinnyvinny/local-transcribe/v3.6.0/.env.example
 cp .env.example .env
 ```
 
@@ -57,7 +57,7 @@ docker compose down
 ## Quick start (single docker run)
 
 ```bash
-docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:3.5.0
+docker run -d --name transcribe -p 127.0.0.1:9876:9876 -v transcribe-models:/data ghcr.io/vinnyvinnyvinny/local-transcribe:3.6.0
 ```
 
 Open http://localhost:9876 — drag and drop an audio file to transcribe.
@@ -248,6 +248,7 @@ Errors are JSON with a message for people in `error`, and a fixed name for progr
 | 404 | `unknown_model`, `not_found` | No such model or address |
 | 413 | `file_too_large` | The file is over 500 MB |
 | 500 | `transcription_failed`, `internal_error` | Transcription failed; `detail` says why |
+| 503 | `queue_full` | More than 1 GB of recordings are waiting. Try again in a few minutes |
 | 503 | `diarization_not_ready`, `model_not_downloaded` | Diarisation is not set up, or the model could not be downloaded |
 
 ---
@@ -307,10 +308,10 @@ Set via environment variables — add them to your `.env` file (Docker Compose) 
 | `MEMORY_LIMIT` | `6g` | Most memory the container may use (Docker Compose) — see [Memory](#memory) |
 | `HF_TOKEN` | — | HuggingFace token — required for speaker diarisation |
 | `PORT` | `9876` | Port to reach the service on (the host port with Docker Compose; the container always uses `9876`) |
-| `BIND_ADDRESS` | `127.0.0.1` | Address Docker Compose publishes on — see [Network access](#network-access) |
+| `BIND_ADDRESS` | `127.0.0.1` | Address Docker Compose publishes on. Another one needs an [API key](#api-key) — see [Network access](#network-access) |
 | `HOST` | `127.0.0.1` | Address to listen on without Docker |
 | `ALLOWED_HOSTS` | — | Extra host names to accept, comma-separated |
-| `API_KEY` | — | A key that every request must send. See [API key](#api-key) |
+| `API_KEY` | — | A key that every request must send, or `open` for none. See [API key](#api-key) |
 | `READ_API_KEY` | — | A second key that can't change anything. See [Read-only key](#read-only-key) |
 | `WHISPER_CACHE_DIR` | `~/.transcribe/models` | Where speech models are stored without Docker. With Docker they are in the `transcribe-models` volume |
 
@@ -357,6 +358,7 @@ Apps written for OpenAI send it this way already: put it in their API key settin
 
 - `GET /health` and the page itself stay open, so that Docker and apps can see the service is running. Neither shows your data or the key.
 - Whoever has this key can do anything the service can. For apps that only need to use it, there is a [read-only key](#read-only-key).
+- **If other devices can connect, it needs a key.** With `BIND_ADDRESS=0.0.0.0` and no key at all, the service doesn't start. If you want to let anyone who can connect do everything, set `API_KEY=open`.
 - **The key isn't encrypted on its way,** and nor is anything else. Beyond this computer, use a network you trust, or put a proxy with HTTPS in front.
 
 The `transcribe` command reads the same setting. Neither key can be set in `config.json`.
@@ -389,7 +391,7 @@ A host firewall such as `ufw` may also need to allow containers to reach the por
 
 ### From another device
 
-Set `BIND_ADDRESS=0.0.0.0` and leave `COMPOSE_FILE` commented out, as that address already covers the bridge. Browsers only allow recording from the microphone over HTTPS or on `localhost`; choosing a file works everywhere. Anyone on your network can then use the service. To connect by name rather than IP address, add the name to `ALLOWED_HOSTS`.
+Set `BIND_ADDRESS=0.0.0.0` and [an API key](#api-key), and leave `COMPOSE_FILE` commented out, as that address already covers the bridge. Browsers only allow recording from the microphone over HTTPS or on `localhost`; choosing a file works everywhere. Without a key, the service doesn't start, unless you set `API_KEY=open`. Anyone on your network can then use it. To connect by name rather than IP address, add the name to `ALLOWED_HOSTS`.
 
 ## Updating
 
@@ -468,7 +470,7 @@ The response includes diarisation status, and `model_ready`, which says whether 
 ```json
 {
   "status": "ok",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "model_ready": true,
   "diarization": {
     "available": true,

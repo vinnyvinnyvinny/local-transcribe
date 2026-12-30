@@ -10,7 +10,6 @@ import { toPhrases } from '../phrases.js';
 import type { ProgressEvent, SpeechEngine, TranscribeOptions, TranscriptResult, WordTimestamp } from './types.js';
 
 // The exact files this code was tested with: the author replaces them from time to time.
-const REVISION = '14bad591109f9512ad41f964d38c55b3c5d4a67e';
 const FILES = ['encoder-model.int8.onnx', 'decoder_joint-model.int8.onnx', 'vocab.txt'] as const;
 
 const FRAME_S = 0.08;        // the model decides what was said in steps of this length
@@ -239,7 +238,7 @@ export class ParakeetEngine implements SpeechEngine {
       if (await stat(path).catch(() => null)) continue;
       await mkdir(dir, { recursive: true });
       await removeAbandonedDownloads(dir);
-      const response = await fetch(`https://huggingface.co/${model.repo}/resolve/${REVISION}/${name}`);
+      const response = await fetch(`https://huggingface.co/${model.repo}/resolve/${model.revision}/${name}`);
       if (!response.ok || !response.body) throw new Error(`Could not download ${name}: HTTP ${response.status}`);
 
       const total = Number(response.headers.get('content-length'));

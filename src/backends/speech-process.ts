@@ -58,9 +58,11 @@ export class SpeechProcess {
     return this.currentModel;
   }
 
-  async transcribe(audio: Buffer, options: TranscribeOptions & { model: string }): Promise<TranscriptResult> {
+  /** @param signal stops the work, by ending the process. The next job then has to load the model again. */
+  async transcribe(audio: Buffer, options: TranscribeOptions & { model: string }, signal?: AbortSignal): Promise<TranscriptResult> {
     const { onProgress, modelTtl = 0, ...workerOptions } = options;
     this.clearIdleTimer();
+    const stop = () => { if (this.child) void terminate(this.child); };
 
     const dir = await mkdtemp(join(tmpdir(), 'transcribe-'));
     const deleteAudio = () => rmSync(dir, { recursive: true, force: true });
@@ -68,12 +70,15 @@ export class SpeechProcess {
     try {
       const audioPath = join(dir, 'audio');
       await writeFile(audioPath, audio);
+      signal?.throwIfAborted();
+      signal?.addEventListener('abort', stop, { once: true });
       const result = await run(this.ensureChild(), { type: 'transcribe', audioPath, options: workerOptions }, event => {
         if (event.status === 'transcribing') this.currentModel = options.model;
         onProgress?.(event);
       });
       return result!;
     } finally {
+      signal?.removeEventListener('abort', stop);
       process.off('exit', deleteAudio);
       deleteAudio();
       // Applies after failures too, so a failed job never leaves a model in memory.

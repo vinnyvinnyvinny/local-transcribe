@@ -3,7 +3,7 @@ name: local-transcribe
 services:
   transcribe:
     # Pinned on purpose, so updating is a choice. See "Updating" in the README.
-    image: ghcr.io/vinnyvinnyvinny/local-transcribe:3.5.0
+    image: ghcr.io/vinnyvinnyvinny/local-transcribe:3.6.0
     ports:
       # Only this machine can connect, unless BIND_ADDRESS is changed.
       # PORT in .env changes the host port; the container always uses 9876.
@@ -19,6 +19,8 @@ services:
       - MODEL_TTL=${MODEL_TTL:-0}
       - AUTO_DOWNLOAD=${AUTO_DOWNLOAD:-false}
       - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
+      # So that it can refuse to start if other devices can connect and there is no key.
+      - BIND_ADDRESS=${BIND_ADDRESS:-127.0.0.1}
       - API_KEY=${API_KEY:-}
       - READ_API_KEY=${READ_API_KEY:-}
     volumes:
