@@ -1,9 +1,13 @@
 // An optional API key. This file is the same in every service of local-ai-kit.
 import { createHash, timingSafeEqual } from 'node:crypto';
 
+/** "open" instead of a main key means that someone chose to have none. An empty setting never means that. */
+export const isOpen = (value: string | undefined): boolean => /^open$/i.test(value ?? '');
+
 /** Reads a key from a setting. Empty means there is none, as Docker Compose passes unset ones that way. */
 export function readKey(name: string, value: string | undefined): string | null {
   if (!value) return null;
+  if (isOpen(value)) throw new Error(`${name} can't be "open". Only the main key can, to leave the service without one`);
   // Anything else can't be relied on to arrive intact in a header. The message must not repeat the key.
   if (!/^[!-~]+$/.test(value)) throw new Error(`${name} can only have English letters, numbers and symbols, without spaces`);
   return value;

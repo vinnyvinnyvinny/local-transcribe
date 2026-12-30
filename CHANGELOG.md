@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [3.6.0] — 2026-12-30
+
+### Added
+
+- **A job now stops when its caller goes away,** such as after giving up on waiting, and one that waits its turn never starts. Before, trying again added another whole job each time. If the model is still being downloaded, that carries on.
+- If more than 1 GB of recordings are waiting, new ones get `503` with the code `queue_full`. One by itself is always accepted.
+
+### Changed
+
+- Whisper models are now downloaded in one exact version, as Parakeet was already, so that every install is the same. Nobody has to download one again.
+- **If other devices can connect, the service now needs a key to start.** That is with `BIND_ADDRESS=0.0.0.0`, and the new `docker-compose.yml`. To let anyone who can connect do everything, as before, set `API_KEY=open`.
+- Without a key, the log now says so if other devices may be able to connect.
+- In [local-ai-kit](https://github.com/vinnyvinnyvinny/local-ai-kit), a main key that was left empty no longer turns off the shared one. Only `open` does.
+
+---
+
 ## [3.5.0] — 2026-12-29
 
 ### Changed

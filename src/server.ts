@@ -7,7 +7,7 @@ import { languageCode } from './languages.js';
 import { KNOWN_MODELS, modelByName, isModelDownloaded, type KnownModel } from './models.js';
 import { OpenAiStream, fromOpenAi, openAiModels, toOpenAi, toOpenAiError } from './openai.js';
 import { refusalReason } from './access.js';
-import { accessOf, checkAccess, READS, type Keys } from './access-level.js';
+import { accessOf, checkAccess, noKeyWarning, READS, type Keys } from './access-level.js';
 import { downloadUntilReady } from './auto-download.js';
 import { SpeechProcess } from './backends/speech-process.js';
 import type { ProgressEvent, SettledEvent, TranscriptResult } from './backends/types.js';
@@ -120,21 +120,58 @@ function checkJob(job: Job, config: ServiceConfig): void {
   }
 }
 
-/** Waits for earlier jobs, then transcribes. */
+/** Nobody is waiting for the answer any more. */
+class ClientGoneError extends Error {}
+
+/** Aborts when the caller goes away before the answer is sent, such as after giving up on waiting. */
+function whenGone(reply: FastifyReply): AbortSignal {
+  const gone = new AbortController();
+  const stop = () => gone.abort(new ClientGoneError('The client went away'));
+  if (reply.raw.destroyed) stop();
+  else reply.raw.once('close', () => { if (!reply.raw.writableFinished) stop(); });
+  return gone.signal;
+}
+
+/** Waits for its turn, unless the caller goes away first. Returns what ends the turn. */
+async function takeTurn(gone: AbortSignal): Promise<() => void> {
+  gone.throwIfAborted();
+  waitingCount++;
+  let leave!: () => void;
+  const left = new Promise<null>(resolve => { leave = () => resolve(null); });
+  gone.addEventListener('abort', leave, { once: true });
+  const turn = mutex.acquire();
+  try {
+    const release = await Promise.race([turn, left]);
+    if (release && !gone.aborted) return release;
+    void turn.then(unused => unused());
+    throw gone.reason;
+  } finally {
+    waitingCount--;
+    gone.removeEventListener('abort', leave);
+  }
+}
+
+/** Waits for earlier jobs, then transcribes. Throws a ClientGoneError if the caller goes away. */
 async function transcribeInTurn(
   audio: Buffer,
   job: Job,
   config: ServiceConfig,
+  gone: AbortSignal,
   { onProgress, onSettled }: { onProgress?: (event: ProgressEvent) => void; onSettled?: (text: string) => void },
 ): Promise<TranscriptResult> {
   const { model, language, modelTtl, words, phrases, diarize, numSpeakers } = job;
-  waitingCount++;
-  const release = await mutex.acquire();
-  waitingCount--;
+  const release = await takeTurn(gone);
+
+  // A download carries on, or someone whose requests time out would never get the model.
+  const stop = new AbortController();
+  const stopIfGone = () => { if (gone.aborted && isModelDownloaded(model, config.cache_dir)) stop.abort(gone.reason); };
+  gone.addEventListener('abort', stopIfGone);
 
   let jobDone!: () => void;
   try {
     await pulls.get(model.name);
+    stopIfGone();
+    stop.signal.throwIfAborted();
     checkDownloaded(job, config);
     activeJob = { model: model.name, done: new Promise(resolve => { jobDone = resolve; }) };
 
@@ -158,16 +195,27 @@ async function transcribeInTurn(
       wordTimestamps: words || diarize,
       ...(phrases && { phrases }),
       onProgress: (event: ProgressEvent | SettledEvent) => {
+        stopIfGone();
         if (event.status === 'settled') return onSettled?.(event.text);
         serviceStatus = event;
         onProgress?.(event);
       },
-    });
+    }, stop.signal);
     if (!sc || !result.words?.length) return result;
 
-    const { segments, speakers_detected } = await sc.diarize(audio, numSpeakers);
+    stop.signal.throwIfAborted();
+    // It can't be told to stop one job, so the program is ended. The next job starts it again.
+    let stopped: Promise<void> | undefined;
+    const stopDiarizing = () => { stopped = sc.stop(); };
+    stop.signal.addEventListener('abort', stopDiarizing, { once: true });
+    const { segments, speakers_detected } = await sc.diarize(audio, numSpeakers).finally(() => {
+      stop.signal.removeEventListener('abort', stopDiarizing);
+      return stopped; // Until it's gone, the next one can't use its port.
+    });
     return { ...result, segments: alignWordsToDiarisation(result.words, segments, words), speakers_detected };
   } catch (err) {
+    // Whatever went wrong then came from stopping it.
+    if (stop.signal.aborted) throw gone.reason;
     if (err instanceof RequestError) throw err;
     const message = err instanceof Error ? err.message : String(err);
     if (message.startsWith(ERR_BAD_AUDIO)) {
@@ -180,6 +228,7 @@ async function transcribeInTurn(
     if (message.startsWith(ERR_BUG551)) throw new RequestError(500, 'timestamp_error', message.replace(ERR_BUG551 + ' ', ''));
     throw err;
   } finally {
+    gone.removeEventListener('abort', stopIfGone);
     serviceStatus = { status: 'idle' };
     activeJob = null;
     jobDone?.();
@@ -205,9 +254,47 @@ function startEvents(reply: FastifyReply): { send: (data: unknown) => void; end:
   };
 }
 
-const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
+/** Ends a request that nobody is waiting for. */
+function leave(reply: FastifyReply, events: { end: () => void } | null): FastifyReply {
+  console.log('[server] Stopped a job, as its caller went away');
+  events?.end();
+  return reply.hijack();
+}
 
-export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadBytes?: number } = {}) {
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024; // 500 MB
+/** The most audio to keep in memory at once, for the job being done and those that wait. */
+const MAX_HELD_BYTES = 1024 * 1024 * 1024; // 1 GB
+let heldBytes = 0;
+
+/** Reads a recording into memory. If there is too much there already, it says to come back later. */
+async function readAudio(file: AsyncIterable<Buffer>, reply: FastifyReply, maxHeldBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let mine = 0;
+  let full = false;
+  const letGo = () => {
+    heldBytes -= mine;
+    mine = 0;
+  };
+  // Once it's answered, or the caller has gone.
+  reply.raw.once('close', letGo);
+  for await (const chunk of file) {
+    // The rest is still read, as many programs only look at the answer once they have sent everything.
+    if (full) continue;
+    chunks.push(chunk);
+    mine += chunk.length;
+    heldBytes += chunk.length;
+    // One by itself is always fine.
+    if (heldBytes > maxHeldBytes && heldBytes > mine) {
+      full = true;
+      chunks.length = 0;
+      letGo();
+    }
+  }
+  if (full) throw new RequestError(503, 'queue_full', 'Too many recordings are waiting. Try again in a few minutes');
+  return Buffer.concat(chunks);
+}
+
+export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES, maxHeldBytes = MAX_HELD_BYTES }: { maxUploadBytes?: number; maxHeldBytes?: number } = {}) {
   const server = Fastify({ logger: false });
   server.register(multipart, { limits: { fileSize: maxUploadBytes } });
 
@@ -368,13 +455,10 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     const job: Job = { model, language, modelTtl, words: wantsWordTimestamps, diarize: wantsDiarize, numSpeakers, mayDownload: accessOf(keysOf(config), request) === 'read_write' };
     checkJob(job, config);
 
-    const chunks: Buffer[] = [];
-    for await (const chunk of data.file) {
-      chunks.push(chunk);
-    }
+    const gone = whenGone(reply);
+    const audioBuffer = await readAudio(data.file, reply, maxHeldBytes);
     // The multipart parser cuts the stream off at the limit without raising an error here.
     if (data.file.truncated) throw tooLarge();
-    const audioBuffer = Buffer.concat(chunks);
 
     if (audioBuffer.length === 0) {
       return reply.status(400).send({ error: 'Empty audio file', code: 'invalid_audio' });
@@ -392,8 +476,9 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     };
 
     try {
-      return respond(200, await transcribeInTurn(audioBuffer, job, config, { onProgress: events?.send }));
+      return respond(200, await transcribeInTurn(audioBuffer, job, config, gone, { onProgress: events?.send }));
     } catch (err) {
+      if (err instanceof ClientGoneError) return leave(reply, events);
       if (err instanceof RequestError) return respond(err.status, { error: err.message, code: err.code, ...err.details });
       const message = err instanceof Error ? err.message : String(err);
       if (wantsStream) return respond(500, { error: message, code: 'transcription_failed' });
@@ -410,7 +495,7 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
   // ── For apps written for OpenAI ───────────────────────────────────────────
 
   /** The recording, and every text field. Fields may come before or after the recording. */
-  async function readForm(request: FastifyRequest): Promise<{ audio: Buffer; fields: Map<string, string[]> }> {
+  async function readForm(request: FastifyRequest, reply: FastifyReply): Promise<{ audio: Buffer; fields: Map<string, string[]> }> {
     const missing = () => new RequestError(400, 'no_file', 'No audio file provided. Send it as multipart form data, in a field named file.');
     if (!request.isMultipart()) throw missing();
     const fields = new Map<string, string[]>();
@@ -420,10 +505,9 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
         fields.set(part.fieldname, [...(fields.get(part.fieldname) ?? []), String(part.value)]);
         continue;
       }
-      const chunks: Buffer[] = [];
-      for await (const chunk of part.file) if (part.fieldname === 'file') chunks.push(chunk);
+      if (part.fieldname === 'file') audio = await readAudio(part.file, reply, maxHeldBytes);
+      else part.file.resume();
       if (part.file.truncated) throw tooLarge();
-      if (part.fieldname === 'file') audio = Buffer.concat(chunks);
     }
     if (!audio) throw missing();
     if (!audio.length) throw new RequestError(400, 'invalid_audio', 'Empty audio file');
@@ -431,7 +515,8 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
   }
 
   server.post('/v1/audio/transcriptions', READS, async (request, reply) => {
-    const { audio, fields } = await readForm(request);
+    const gone = whenGone(reply);
+    const { audio, fields } = await readForm(request, reply);
     const config = await loadConfig();
     const wanted = fromOpenAi(fields, config.default_model);
     const language = languageCode(wanted.language ?? config.language);
@@ -452,13 +537,14 @@ export function createServer({ maxUploadBytes = MAX_UPLOAD_BYTES }: { maxUploadB
     const events = wanted.stream ? startEvents(reply) : null;
     const stream = events && new OpenAiStream(events.send);
     try {
-      const result = await transcribeInTurn(audio, job, config, { onSettled: text => stream?.onText(text) });
+      const result = await transcribeInTurn(audio, job, config, gone, { onSettled: text => stream?.onText(text) });
       if (!stream) {
         const { type, body } = toOpenAi(result, wanted);
         return reply.type(type).send(body);
       }
       stream.end(result);
     } catch (err) {
+      if (err instanceof ClientGoneError) return leave(reply, events);
       const message = err instanceof Error ? err.message : String(err);
       const failure = err instanceof RequestError ? err : isOffline(message)
         ? new RequestError(503, 'model_not_downloaded', `Model ${job.model.name} is not downloaded, and it could not be fetched. Check the network connection.`)
@@ -494,8 +580,10 @@ export async function startServer(port?: number): Promise<void> {
 
   // A container must listen on all interfaces for its published port to work; otherwise loopback only.
   const host = process.env['HOST'] || (process.env['DOCKER_ENV'] === '1' ? '0.0.0.0' : '127.0.0.1');
+  const warning = noKeyWarning(process.env, keysOf(config), host);
   await server.listen({ port: listenPort, host });
   console.log(`[server] Transcription service listening on http://${host}:${listenPort}`);
+  if (warning) console.warn(`[server] ${warning}`);
 
   const model = modelByName(config.default_model);
   if (config.auto_download && model) {

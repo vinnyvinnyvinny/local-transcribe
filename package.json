@@ -1,6 +1,6 @@
 {
   "name": "@vinnyvinnyvinny/local-transcribe",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "description": "Lightweight local HTTP transcription service powered by Whisper and Parakeet — converts audio to text via a simple REST API",
   "type": "module",
   "main": "dist/index.js",
@@ -13,7 +13,7 @@
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "lint": "tsc --noEmit",
-    "test": "tsx --test test/access.test.ts test/config.test.ts test/cli.test.ts test/whisper.test.ts test/parakeet.test.ts test/speech-process.test.ts test/telemetry.test.ts test/sidecar.test.ts test/server.test.ts test/openai.test.ts test/auto-download.test.ts test/diarize.test.ts"
+    "test": "tsx --test test/access.test.ts test/config.test.ts test/cli.test.ts test/whisper.test.ts test/parakeet.test.ts test/speech-process.test.ts test/telemetry.test.ts test/sidecar.test.ts test/server.test.ts test/cancel.test.ts test/openai.test.ts test/auto-download.test.ts test/diarize.test.ts"
   },
   "keywords": [
     "transcription",

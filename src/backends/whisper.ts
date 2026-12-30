@@ -270,6 +270,8 @@ async function loadPipeline(
 ): Promise<Pipeline> {
   const { pipeline, env } = await import('@huggingface/transformers');
   if (cacheDir) env.cacheDir = cacheDir;
+  // The library's own "revision" option would look for the files in another folder, and download them again.
+  env.remotePathTemplate = `{model}/resolve/${model.revision}/`;
   const isDownloaded = !!cacheDir && isModelDownloaded(model, cacheDir);
 
   let reported = -1;

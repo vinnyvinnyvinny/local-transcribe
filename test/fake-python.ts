@@ -9,6 +9,7 @@ import { join } from 'node:path';
  *   FAKE_EXIT=1          print an error and exit at once
  *   FAKE_START_MS=500    take this long to become healthy
  *   FAKE_IGNORE_TERM=1   ignore SIGTERM
+ *   FAKE_NEVER_DONE=1    accept audio, but never answer
  */
 export function installFakePython() {
   const dir = mkdtempSync(join(tmpdir(), 'fake-python-'));
@@ -23,6 +24,7 @@ if (process.env.FAKE_IGNORE_TERM) process.on('SIGTERM', () => {});
 const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
 setTimeout(() => require('http').createServer((req, res) => {
   req.resume();
+  if (process.env.FAKE_NEVER_DONE && req.method === 'POST') return;
   req.on('end', () => res.end(JSON.stringify({ status: 'ok', segments: [], speakers_detected: 0 })));
 }).listen(port, '127.0.0.1'), Number(process.env.FAKE_START_MS ?? 0));
 `);

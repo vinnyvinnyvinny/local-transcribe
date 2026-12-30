@@ -257,12 +257,13 @@ test('the read-only key can use the service, but not change its models', async (
       assert.equal((await ask('POST', '/models/unload', key)).status, 401);
     }
 
-    // Unless the kit says the main key was turned off, and this one is shared.
-    for (const [own, expected] of [['main', null], ['read', 'reader-key-2'], ['main,read', 'reader-key-2']] as const) {
-      process.env['OWN_KEYS'] = own;
-      assert.equal((await loadConfig()).read_api_key, expected, own);
-    }
-    delete process.env['OWN_KEYS'];
+    // An empty main key never opens the service: the shared one counts.
+    process.env['SHARED_API_KEY'] = 'shared-main-5';
+    assert.equal((await loadConfig()).api_key, 'shared-main-5');
+    // Only the word "open" does.
+    process.env['API_KEY'] = 'open';
+    assert.equal((await ask('GET', '/access')).text, '{"access":"read_write"}');
+    delete process.env['SHARED_API_KEY'];
     process.env['API_KEY'] = 'reader-key-2';
     await assert.rejects(loadConfig(), /^Error: READ_API_KEY must be different(?!.*reader)/);
   } finally {
@@ -270,6 +271,5 @@ test('the read-only key can use the service, but not change its models', async (
     delete process.env['READ_API_KEY'];
     delete process.env['SHARED_API_KEY'];
     delete process.env['SHARED_READ_API_KEY'];
-    delete process.env['OWN_KEYS'];
   }
 });

@@ -11,7 +11,7 @@ process.env['PYANNOTE_CACHE'] = cache;
 const spawnedSince = (count: number) => python.spawnedPids().slice(count);
 
 afterEach(() => {
-  for (const name of ['FAKE_EXIT', 'FAKE_START_MS', 'FAKE_IGNORE_TERM']) delete process.env[name];
+  for (const name of ['FAKE_EXIT', 'FAKE_START_MS', 'FAKE_IGNORE_TERM', 'FAKE_NEVER_DONE']) delete process.env[name];
 });
 after(() => rmSync(python.dir, { recursive: true, force: true }));
 
@@ -43,6 +43,21 @@ test('stop() ends the process even if it ignores SIGTERM', async () => {
   await sidecar.stop();
   assert.ok(!isAlive(pid));
   assert.equal(sidecar.getStatus(), 'not_setup');
+});
+
+test('stopping it ends the work it was doing, and the next job can start it again on the same port', async () => {
+  process.env['FAKE_NEVER_DONE'] = '1';
+  const sidecar = new PyannoteSidecar(await freePort(), 'dummy');
+  await sidecar.ensureReady();
+  const working = sidecar.diarize(Buffer.from('x'));
+  working.catch(() => {});
+  await new Promise(r => setTimeout(r, 100));
+  await sidecar.stop();
+  await assert.rejects(working);
+  delete process.env['FAKE_NEVER_DONE'];
+  await sidecar.ensureReady();
+  assert.equal((await sidecar.diarize(Buffer.from('x'))).speakers_detected, 0);
+  await sidecar.stop();
 });
 
 test('a crashed sidecar is restarted on the next request', async () => {

@@ -1,6 +1,6 @@
 import type { FastifyRequest } from 'fastify';
 import { RequestError } from './errors.js';
-import { keyRefusal, readKey } from './key.js';
+import { isOpen, keyRefusal, readKey } from './key.js';
 
 // An optional key that can only read. This file is the same in every service of local-ai-kit.
 
@@ -23,8 +23,8 @@ export interface Keys {
   sharedReadApiKey?: string | null;
 }
 
-// A shared key only counts beside one of the same kind. The kit passes on the shared one as the service's
-// own, unless that was set, so having none means that someone turned it off for this service.
+// A shared key only counts beside one of the same kind. readKeys() makes the shared main key the service's own
+// if it has none. A read-only one is different: having none means that someone turned it off for this service.
 const both = (own: string | null, shared: string | null | undefined): string[] => (own == null ? [] : shared == null ? [own] : [own, shared]);
 const mainKeys = ({ apiKey, sharedApiKey }: Keys): string[] => both(apiKey, sharedApiKey);
 const readOnlyKeys = ({ readApiKey, sharedReadApiKey }: Keys): string[] => both(readApiKey, sharedReadApiKey);
@@ -37,13 +37,31 @@ export function checkKeys(keys: Keys): void {
 
 /** Reads the keys from the settings, and throws if they can't be used. */
 export function readKeys(env: NodeJS.ProcessEnv): Required<Keys> {
+  // Someone chose to leave this service open, so no key counts, not even a shared read-only one.
+  if (isOpen(env['API_KEY'])) return { apiKey: null, readApiKey: null, sharedApiKey: null, sharedReadApiKey: null };
   const read = (name: string): string | null => readKey(name, env[name]);
-  const keys = { apiKey: read('API_KEY'), readApiKey: read('READ_API_KEY'), sharedApiKey: read('SHARED_API_KEY'), sharedReadApiKey: read('SHARED_READ_API_KEY') };
-  // local-ai-kit says here which keys were set for this service alone. "main" without "read" means that
-  // someone turned off its main key, and the read-only one is shared by all the services. It stays open then.
-  if (keys.apiKey === null && env['OWN_KEYS'] === 'main') keys.readApiKey = null;
+  const sharedApiKey = isOpen(env['SHARED_API_KEY']) ? null : read('SHARED_API_KEY');
+  // An empty main key is the same as none, so the shared one still counts: a blank line must not open the service.
+  const keys = { apiKey: read('API_KEY') ?? sharedApiKey, readApiKey: read('READ_API_KEY'), sharedApiKey, sharedReadApiKey: read('SHARED_READ_API_KEY') };
   checkKeys(keys);
   return keys;
+}
+
+const ONLY_HERE = /^(127(\.\d+){3}|localhost|\[?::1\]?)$/i;
+
+/**
+ * What to say in the log if the service needs no key, or null if there is nothing to say. Throws if other
+ * devices can reach it, and nobody chose that. In a container, only BIND_ADDRESS can say whether they can.
+ */
+export function noKeyWarning(env: NodeJS.ProcessEnv, keys: Keys, host: string, otherKeys = 0): string | null {
+  if (mainKeys(keys).length + readOnlyKeys(keys).length + otherKeys > 0) return null;
+  const address = env['BIND_ADDRESS'];
+  if (ONLY_HERE.test(address || host)) return null;
+  const chosen = isOpen(env['API_KEY']);
+  if (address && !chosen) {
+    throw new Error(`Other devices can connect, as the address is ${address}, but there is no key. Set API_KEY (LOCAL_AI_API_KEY in local-ai-kit), or set it to "open" to let anyone who can connect do everything`);
+  }
+  return `There is no key${chosen ? ', as API_KEY is "open"' : ''}. Anyone who can connect can do everything`;
 }
 
 const refusalFor = (key: string, { routeOptions, headers }: FastifyRequest): string | null => keyRefusal(key, routeOptions.url, headers.authorization);
